@@ -1,0 +1,186 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Bengali", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #FAF7F2;
+    color: #0B132B;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+  }
+}
+
+@layer components {
+  /* 60-30-10 Luxury Retail Surface */
+  .luxury-card {
+    background-color: #FFFFFF;
+    border: 1px solid #E8DFD1;
+    box-shadow: 0 10px 28px -12px rgba(11, 19, 43, 0.08);
+  }
+
+  /* 10% Prestige & Primary Action Accent: Satin 22K Gold Gradient */
+  .btn-gold {
+    background: linear-gradient(135deg, #B8860B 0%, #D4AF37 100%);
+    color: #FFFFFF;
+    border-radius: 10px;
+    box-shadow: 0 4px 14px rgba(184, 134, 11, 0.25);
+    transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      filter 180ms ease;
+  }
+  .btn-gold:hover:not(:disabled) {
+    transform: translateY(-1.5px);
+    box-shadow: 0 8px 22px -4px rgba(184, 134, 11, 0.42);
+    filter: brightness(1.03);
+  }
+  .btn-gold:active:not(:disabled) {
+    transform: translateY(0);
+    box-shadow: 0 2px 8px rgba(184, 134, 11, 0.28);
+  }
+
+  /* 30% Trust & Authority Anchor: Deep Royal Midnight */
+  .btn-navy {
+    background-color: #0B132B;
+    color: #F5E6C4;
+    border-radius: 10px;
+    transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      background-color 180ms ease,
+      box-shadow 180ms ease;
+  }
+  .btn-navy:hover:not(:disabled) {
+    background-color: #162246;
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px -6px rgba(11, 19, 43, 0.35);
+  }
+
+  /* Secondary Button: Pearl White with Champagne Border */
+  .btn-secondary {
+    background-color: #FFFFFF;
+    border: 1px solid #D6C7B2;
+    color: #0B132B;
+    border-radius: 10px;
+    transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      background-color 180ms ease,
+      border-color 180ms ease;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background-color: #FAF7F2;
+    border-color: #B8860B;
+  }
+
+  /* Soft Muted Rose Danger / Delete Button */
+  .btn-danger-soft {
+    background-color: #FEF2F2;
+    border: 1px solid #FECACA;
+    color: #B91C1C;
+    border-radius: 10px;
+    transition: background-color 160ms ease, border-color 160ms ease;
+  }
+  .btn-danger-soft:hover:not(:disabled) {
+    background-color: #FEE2E2;
+    border-color: #FCA5A5;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-gold,
+  .btn-navy,
+  .btn-secondary,
+  .btn-danger-soft {
+    transition: none;
+  }
+  .btn-gold:hover:not(:disabled),
+  .btn-navy:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+   RAZOR-SHARP PURE VECTOR PRINT & PDF ENGINE (@media print)
+   Supports A4 Half Page (Top Half of A4) & A4 Full Page with Crisp Bengali
+   ============================================================================ */
+@page {
+  size: A4 portrait;
+  margin: 8mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0B132B !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  #invoice-print-area,
+  #invoice-print-area *,
+  #invoice-print-fallback,
+  #invoice-print-fallback * {
+    word-spacing: normal !important;
+    letter-spacing: normal !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #invoice-print-area.print-layout-a4-half,
+  #invoice-print-fallback.print-layout-a4-half {
+    width: 190mm !important;
+    max-width: 190mm !important;
+    height: 136mm !important;
+    max-height: 138mm !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+    overflow: hidden !important;
+    page-break-after: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  #invoice-print-area.print-layout-a4-full,
+  #invoice-print-fallback.print-layout-a4-full {
+    width: 190mm !important;
+    max-width: 190mm !important;
+    min-height: 272mm !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+  }
+}

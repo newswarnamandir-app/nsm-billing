@@ -1,0 +1,8 @@
+{
+  "name": "Remix New Swarna Mandir Billing",
+  "description": "Modern jewellery shop billing, GST invoicing, customer ledger, and sales analytics app for Indian jewellers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
