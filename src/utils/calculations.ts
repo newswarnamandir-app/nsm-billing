@@ -54,6 +54,15 @@ export function getTodayIST(offsetDays = 0): string {
 }
 
 /**
+ * Returns a full ISO-8601 timestamp anchored to India Standard Time (+05:30),
+ * e.g. `2026-12-15T20:05:12.345+05:30`.
+ */
+export function getNowISTIso(): string {
+  const istMs = Date.now() + 5.5 * 60 * 60 * 1000;
+  return `${new Date(istMs).toISOString().slice(0, 23)}+05:30`;
+}
+
+/**
  * Masks any 12-digit Aadhaar number to XXXX-XXXX-1234 for customer privacy & compliance.
  * Preserves partial input (< 12 digits) while typing; masks immediately upon 12 digits or paste.
  */
@@ -129,6 +138,50 @@ export function isGoldCategory(category: MetalCategory): boolean {
 
 export function isSilverCategory(category: MetalCategory): boolean {
   return category === 'Silver' || category === 'Sterling Silver (925)';
+}
+
+/**
+ * Standard Indian GST HSN codes for jewellery:
+ * - 7113: Articles of jewellery of precious metal (Gold 22K/18K/14K/9K, Diamond/Stone)
+ * - 7114: Articles of goldsmiths' or silversmiths' wares (Silver / 925 Sterling articles)
+ */
+export function getDefaultHsnForMetal(category: MetalCategory): string {
+  return isSilverCategory(category) ? '7114' : '7113';
+}
+
+/**
+ * Non-blocking BIS HUID compliance check:
+ * 22K, 18K, and 14K gold jewellery require a 6-character alphanumeric HUID on Tax Invoices.
+ */
+export function requiresBisHuidReminder(
+  item: Pick<BillItem, 'metalCategory' | 'huidCode' | 'netWeight' | 'grossWeight' | 'itemName'>
+): boolean {
+  const isHallmarkMandatoryPurity =
+    item.metalCategory === 'Gold 22K' ||
+    item.metalCategory === 'Gold 18K' ||
+    item.metalCategory === 'Gold 14K';
+  if (!isHallmarkMandatoryPurity) return false;
+  const hasContent =
+    (Number(item.netWeight) || 0) > 0 ||
+    (Number(item.grossWeight) || 0) > 0 ||
+    Boolean((item.itemName || '').trim());
+  if (!hasContent) return false;
+  return !/^[A-Z0-9]{6}$/.test((item.huidCode || '').trim().toUpperCase());
+}
+
+/**
+ * Maps workshop metal labels to standard fine-metal purity percentages for Karigor Fine-Gold ledger math.
+ */
+export function getPurityPercentForMetalLabel(metal: string): number {
+  const lower = (metal || '').toLowerCase();
+  if (lower.includes('24k') || lower.includes('999') || lower.includes('fine')) return 99.9;
+  if (lower.includes('22k') || lower.includes('916')) return 91.6;
+  if (lower.includes('18k') || lower.includes('750')) return 75;
+  if (lower.includes('14k') || lower.includes('585')) return 58.5;
+  if (lower.includes('9k') || lower.includes('375')) return 37.5;
+  if (lower.includes('925') || lower.includes('sterling')) return 92.5;
+  if (lower.includes('silver')) return 80;
+  return 91.6;
 }
 
 export function getMetalDisplayLabel(
@@ -390,10 +443,12 @@ export function recalculateItem(item: BillItem): BillItem {
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')
     .slice(0, 6);
+  const hsnCode = (item.hsnCode || '').trim() || getDefaultHsnForMetal(item.metalCategory);
 
   return {
     ...item,
     huidCode,
+    hsnCode,
     grossWeight,
     stoneWeight,
     netWeight,
@@ -741,7 +796,7 @@ export function numberToIndianWords(amount: number): string {
 }
 
 export function generateNextInvoiceNumber(bills: Invoice[]): string {
-  const currentYear = new Date().getFullYear();
+  const currentYear = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
   const prefix = `INV-${currentYear}-`;
   let maxSeq = 0;
 
@@ -760,7 +815,7 @@ export function generateNextInvoiceNumber(bills: Invoice[]): string {
 }
 
 export function generateNextOpeningKhataNo(bills: Invoice[]): string {
-  const currentYear = new Date().getFullYear();
+  const currentYear = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
   const prefix = `PK-${currentYear}-`;
   let maxSeq = 0;
 
@@ -778,7 +833,7 @@ export function generateNextOpeningKhataNo(bills: Invoice[]): string {
 }
 
 export function generateNextOrderNumber(bills: Invoice[]): string {
-  const currentYear = new Date().getFullYear();
+  const currentYear = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
   const prefix = `ORD-${currentYear}-`;
   let maxSeq = 0;
 
@@ -1095,14 +1150,19 @@ export function getDaysUntilMonthDay(isoDate?: string): number | null {
   const day = parseInt(parts[2], 10);
   if (!Number.isFinite(month) || !Number.isFinite(day)) return null;
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  let target = new Date(today.getFullYear(), month - 1, day);
-  target.setHours(0, 0, 0, 0);
-  if (target.getTime() < today.getTime()) {
-    target = new Date(today.getFullYear() + 1, month - 1, day);
+  const todayIstStr = getTodayIST();
+  const todayYear = parseInt(todayIstStr.slice(0, 4), 10);
+  const todayMs = Date.parse(`${todayIstStr}T00:00:00+05:30`);
+  if (!Number.isFinite(todayMs) || !Number.isFinite(todayYear)) return null;
+
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  let targetMs = Date.parse(`${todayYear}-${mm}-${dd}T00:00:00+05:30`);
+  if (!Number.isFinite(targetMs)) return null;
+  if (targetMs < todayMs) {
+    targetMs = Date.parse(`${todayYear + 1}-${mm}-${dd}T00:00:00+05:30`);
   }
-  const diffMs = target.getTime() - today.getTime();
+  const diffMs = targetMs - todayMs;
   return Math.round(diffMs / (1000 * 60 * 60 * 24));
 }
 
@@ -1246,8 +1306,8 @@ export function calculateBondhokiInterest(loan: BondhokiLoan, asOfDateIso?: stri
       ? loan.releasedDate
       : getTodayIST());
 
-  const start = new Date(`${startStr}T00:00:00`);
-  const end = new Date(`${endStr}T00:00:00`);
+  const start = new Date(`${startStr}T00:00:00+05:30`);
+  const end = new Date(`${endStr}T00:00:00+05:30`);
   const diffMs = end.getTime() - start.getTime();
   const daysElapsed = Number.isFinite(diffMs)
     ? Math.max(0, Math.round(diffMs / (1000 * 60 * 60 * 24)))
@@ -1276,7 +1336,7 @@ export function calculateBondhokiInterest(loan: BondhokiLoan, asOfDateIso?: stri
 }
 
 export function generateNextTicketNo(loans: BondhokiLoan[]): string {
-  const year = new Date().getFullYear();
+  const year = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
   const prefix = `GL-${year}-`;
   let maxSeq = 0;
   for (const loan of loans) {
@@ -1334,7 +1394,7 @@ export function buildBondhokiWhatsAppUrl(loan: BondhokiLoan, settings: ShopSetti
 }
 
 export function generateNextSchemeNo(schemes: SwarnaSanchayScheme[]): string {
-  const year = new Date().getFullYear();
+  const year = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
   const prefix = `SCH-${year}-`;
   let maxSeq = 0;
   for (const scheme of schemes) {
@@ -1472,8 +1532,8 @@ export function isMonthDayToday(isoDate?: string): boolean {
   if (parts.length !== 3) return false;
   const m = parseInt(parts[1], 10);
   const d = parseInt(parts[2], 10);
-  const now = new Date();
-  return now.getMonth() + 1 === m && now.getDate() === d;
+  const todayIst = getTodayIST().split('-');
+  return parseInt(todayIst[1], 10) === m && parseInt(todayIst[2], 10) === d;
 }
 
 export function isMonthDayThisMonth(isoDate?: string): boolean {
@@ -1481,8 +1541,8 @@ export function isMonthDayThisMonth(isoDate?: string): boolean {
   const parts = isoDate.split('-');
   if (parts.length !== 3) return false;
   const m = parseInt(parts[1], 10);
-  const now = new Date();
-  return now.getMonth() + 1 === m;
+  const todayIst = getTodayIST().split('-');
+  return parseInt(todayIst[1], 10) === m;
 }
 
 export function buildMarketingWhatsAppUrl(mobile: string, message: string): string {

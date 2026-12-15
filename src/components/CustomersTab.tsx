@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cake,
   CheckCircle2,
@@ -33,6 +33,8 @@ interface CustomersTabProps {
   bills: Invoice[];
   settings: ShopSettings;
   isAdmin: boolean;
+  initialSearch?: string;
+  searchTrigger?: number;
   onBulkImportCustomers: (imported: Customer[]) => Promise<void>;
   onOpenCustomerStatement: (customerInvoices: Invoice[]) => void;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
@@ -45,13 +47,22 @@ export const CustomersTab: React.FC<CustomersTabProps> = ({
   bills,
   settings,
   isAdmin,
+  initialSearch,
+  searchTrigger,
   onBulkImportCustomers,
   onOpenCustomerStatement,
   onNotify,
 }) => {
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch || '');
   const [filter, setFilter] = useState<CustomerFilter>('ALL');
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  useEffect(() => {
+    if (searchTrigger && searchTrigger > 0 && initialSearch !== undefined) {
+      setSearch(initialSearch);
+      setFilter('ALL');
+    }
+  }, [initialSearch, searchTrigger]);
 
   // Bulk Import Customers CSV Modal State
   const [importOpen, setImportOpen] = useState(false);

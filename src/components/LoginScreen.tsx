@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock, RefreshCw, ShieldCheck, User } from 'lucide-react';
 import { AppUser, SessionUser, ShopSettings } from '../types';
+import { hashPassword, verifyPassword } from '../utils/passwordHash';
 
 interface LoginScreenProps {
   settings: ShopSettings;
   users: AppUser[];
   onLoginSuccess: (session: SessionUser) => void;
+  onMigrateUserPassword?: (userId: string, hashedPassword: string) => Promise<void>;
   onSyncUsersFromSheet?: () => Promise<void>;
   syncingUsers?: boolean;
 }
@@ -14,6 +16,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   settings,
   users,
   onLoginSuccess,
+  onMigrateUserPassword,
   onSyncUsersFromSheet,
   syncingUsers = false,
 }) => {
@@ -21,19 +24,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [hasFactoryDefaultAdmin, setHasFactoryDefaultAdmin] = useState(false);
 
-  const hasFactoryDefaultAdmin = users.some(
-    (u) =>
-      u.role === 'ADMIN' &&
-      u.username.trim().toLowerCase() === 'admin' &&
-      u.password === 'Admin'
-  );
+  useEffect(() => {
+    let active = true;
+    const defaultAdmin = users.find(
+      (u) => u.role === 'ADMIN' && u.username.trim().toLowerCase() === 'admin'
+    );
+    if (!defaultAdmin) {
+      setHasFactoryDefaultAdmin(false);
+      return;
+    }
+    void verifyPassword('Admin', defaultAdmin.password).then(({ valid }) => {
+      if (active) setHasFactoryDefaultAdmin(valid);
+    });
+    return () => {
+      active = false;
+    };
+  }, [users]);
 
   const matchedPreviewUser = username.trim()
     ? users.find((u) => u.username.trim().toLowerCase() === username.trim().toLowerCase())
     : undefined;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanUser = username.trim().toLowerCase();
     if (!cleanUser || !password) {
@@ -41,24 +55,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       return;
     }
 
-    const matched = users.find(
-      (u) =>
-        u.username.trim().toLowerCase() === cleanUser &&
-        u.password === password
-    );
-
-    if (!matched) {
+    const candidate = users.find((u) => u.username.trim().toLowerCase() === cleanUser);
+    if (!candidate) {
       setErrorMsg('Invalid username or password. Please check and try again.');
       return;
     }
 
+    const { valid, needsMigration } = await verifyPassword(password, candidate.password);
+    if (!valid) {
+      setErrorMsg('Invalid username or password. Please check and try again.');
+      return;
+    }
+
+    if (needsMigration && onMigrateUserPassword) {
+      const hashed = await hashPassword(password);
+      void onMigrateUserPassword(candidate.id, hashed);
+    }
+
     setErrorMsg(null);
-    const tabs = matched.allowedTabs || matched.AllowedTabs;
+    const tabs = candidate.allowedTabs || candidate.AllowedTabs;
     onLoginSuccess({
-      id: matched.id,
-      username: matched.username,
-      fullName: matched.fullName,
-      role: matched.role,
+      id: candidate.id,
+      username: candidate.username,
+      fullName: candidate.fullName,
+      role: candidate.role,
       allowedTabs: tabs,
       AllowedTabs: tabs,
     });

@@ -102,6 +102,7 @@ export interface BillItem {
   stockPiecesDeducted?: number;
   lockedRatePerGm?: number;
   bookedWeightGm?: number;
+  hsnCode?: string;
 }
 
 export type OldExchangeMetalType = 'Old Gold' | 'Old Silver';
@@ -157,6 +158,10 @@ export interface Invoice {
   convertedFromOrderNo?: string;
   convertedToInvoiceNo?: string;
   itemsSummary?: string;
+  designPhotoBase64?: string;
+  orderDesignNote?: string;
+  karigorName?: string;
+  karigorJobId?: string;
   createdBy?: string;
   customerId?: string;
   customerMobile: string;
@@ -338,6 +343,7 @@ export interface ShopSettings {
   reminderLanguage?: 'en' | 'bn';
   enableBondhoki: boolean;
   enableScheme: boolean;
+  lastWipedAt?: string;
 }
 
 export type StockType = 'TAGGED' | 'BULK';
@@ -407,6 +413,15 @@ export interface KarigorEntry {
   goldIssuedGm: number;
   ornamentReceivedGm: number;
   wastageLossGm: number;
+  purityPercent?: number;
+  fineGoldIssuedGm?: number;
+  fineGoldReceivedGm?: number;
+  approvedWastageFineGm?: number;
+  majuriAmount?: number;
+  majuriPaid?: number;
+  designPhotoBase64?: string;
+  deliveryDate?: string;
+  sizeNote?: string;
   status: KarigorStatus;
   note?: string;
   createdAt: string;

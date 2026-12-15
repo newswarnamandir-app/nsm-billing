@@ -10,7 +10,7 @@ import {
   StockItem,
   SwarnaSanchayScheme,
 } from '../types';
-import { getStoredGasUrl } from './storage';
+import { DEFAULT_GAS_WEB_APP_URL, getStoredGasUrl, sanitizeGasUrl } from './storage';
 
 export interface GasGetAllResponse {
   status: 'ok' | 'error';
@@ -38,7 +38,7 @@ export interface GasTestResult {
 }
 
 export async function testGasGetAllData(url: string): Promise<GasTestResult> {
-  const cleanUrl = (url || getStoredGasUrl()).trim();
+  const cleanUrl = sanitizeGasUrl(url) || sanitizeGasUrl(getStoredGasUrl()) || DEFAULT_GAS_WEB_APP_URL;
   if (!cleanUrl) {
     return {
       ok: false,
@@ -99,7 +99,7 @@ export async function testGasGetAllData(url: string): Promise<GasTestResult> {
 }
 
 export async function fetchAllFromGas(url: string): Promise<GasGetAllResponse> {
-  const cleanUrl = (url || getStoredGasUrl()).trim();
+  const cleanUrl = sanitizeGasUrl(url) || sanitizeGasUrl(getStoredGasUrl()) || DEFAULT_GAS_WEB_APP_URL;
   if (!cleanUrl) {
     return {
       status: 'error',
@@ -110,16 +110,46 @@ export async function fetchAllFromGas(url: string): Promise<GasGetAllResponse> {
     const separator = cleanUrl.includes('?') ? '&' : '?';
     const res = await fetch(`${cleanUrl}${separator}action=getAllData`, {
       method: 'GET',
+      cache: 'no-store',
     });
+    const rawText = await res.text();
     if (!res.ok) {
-      return { status: 'error', message: `HTTP ${res.status}` };
+      const detail = res.statusText ? ` ${res.statusText}` : '';
+      return {
+        status: 'error',
+        message: `HTTP ${res.status}${detail} from Google Apps Script /exec URL`,
+      };
     }
-    const data = (await res.json()) as GasGetAllResponse;
-    return data;
+
+    try {
+      const data = JSON.parse(rawText) as GasGetAllResponse;
+      if (!data || typeof data !== 'object') {
+        return {
+          status: 'error',
+          message: 'Unexpected empty JSON payload from Google Apps Script.',
+        };
+      }
+      return data;
+    } catch {
+      const trimmed = rawText.trim();
+      if (trimmed.startsWith('<')) {
+        return {
+          status: 'error',
+          message: `HTTP ${res.status}: Apps Script returned HTML instead of JSON (check /exec URL and set Web App access to "Anyone").`,
+        };
+      }
+      return {
+        status: 'error',
+        message: `Invalid JSON response from Apps Script (HTTP ${res.status}).`,
+      };
+    }
   } catch (err) {
     return {
       status: 'error',
-      message: err instanceof Error ? err.message : 'Sync failed',
+      message:
+        err instanceof Error
+          ? `Network error: ${err.message}`
+          : 'Network error reaching Google Apps Script /exec URL.',
     };
   }
 }
@@ -128,7 +158,7 @@ export async function postToGas(
   url: string,
   body: Record<string, unknown>
 ): Promise<{ ok: boolean; missingUrl?: boolean; message: string }> {
-  const cleanUrl = (url || getStoredGasUrl()).trim();
+  const cleanUrl = sanitizeGasUrl(url) || sanitizeGasUrl(getStoredGasUrl()) || DEFAULT_GAS_WEB_APP_URL;
   if (!cleanUrl) {
     return {
       ok: false,
@@ -298,6 +328,10 @@ function doPost(e) {
       var settingsObj = body.settings || body.payload || {};
       saveSettingsSheet(ss, settingsObj);
       return jsonResponse({ status: 'ok', message: 'Settings synced to Sheet.' });
+    }
+    if (action === 'resetAllData') {
+      clearTransactionalTabs(ss);
+      return jsonResponse({ status: 'ok', message: 'All transactional tabs wiped cleanly (Settings & Users preserved).' });
     }
     return jsonResponse({ status: 'error', message: 'Unknown POST action: ' + action });
   } catch (err) {
@@ -529,11 +563,33 @@ function readJsonSheet(ss, name) {
   return out;
 }
 
+function clearTransactionalTabs(ss) {
+  var tabs = [
+    'Bills',
+    'Customers',
+    'DuePayments',
+    'ReadyStock',
+    'BondhokiLoans',
+    'SwarnaSanchay',
+    'CashOutflows',
+    'RateHistory',
+    'KarigorLedger'
+  ];
+  tabs.forEach(function(tabName) {
+    var sheet = ss.getSheetByName(tabName);
+    if (sheet && sheet.getLastRow() > 1) {
+      sheet.deleteRows(2, sheet.getLastRow() - 1);
+    }
+  });
+}
+
 function saveSettingsSheet(ss, settings) {
   var sheet = getOrCreateSheet(ss, 'Settings', ['Key', 'Value']);
   sheet.clearContents();
   sheet.appendRow(['Key', 'Value']);
-  sheet.appendRow(['shopSettings', JSON.stringify(settings)]);
+  var serialized = JSON.stringify(settings);
+  sheet.appendRow(['SHOP_SETTINGS_JSON', serialized]);
+  sheet.appendRow(['shopSettings', serialized]);
 }
 
 function readSettingsSheet(ss) {
@@ -541,7 +597,7 @@ function readSettingsSheet(ss) {
   if (!sheet) return {};
   var rows = sheet.getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    if (rows[i][0] === 'shopSettings' && rows[i][1]) {
+    if ((rows[i][0] === 'SHOP_SETTINGS_JSON' || rows[i][0] === 'shopSettings') && rows[i][1]) {
       try { return JSON.parse(rows[i][1]); } catch (err) {}
     }
   }

@@ -159,6 +159,7 @@ export async function exportSummaryReportPdf(params: {
           .join('');
 
   const todayStr = new Date().toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
     year: 'numeric',

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
@@ -10,6 +10,7 @@ import {
   Layers,
   PackagePlus,
   Plus,
+  QrCode,
   RotateCcw,
   Search,
   Tag,
@@ -17,6 +18,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { QrTagSheetModal } from './QrTagSheetModal';
 import {
   MakingChargeUnit,
   MetalCategory,
@@ -47,6 +49,8 @@ interface ReadyStockTabProps {
   stockItems: StockItem[];
   settings: ShopSettings;
   isAdmin: boolean;
+  initialSearch?: string;
+  searchTrigger?: number;
   onSaveStockItem: (item: StockItem) => Promise<void>;
   onBulkImportStock: (items: StockItem[]) => Promise<void>;
   onDeleteStockItem: (stockId: string) => Promise<void>;
@@ -273,6 +277,8 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
   stockItems,
   settings,
   isAdmin,
+  initialSearch,
+  searchTrigger,
   onSaveStockItem,
   onBulkImportStock,
   onDeleteStockItem,
@@ -309,17 +315,59 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Organized List Filters
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch || '');
   const [purityFilter, setPurityFilter] = useState<StockPurityFilter>('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'AVAILABLE' | 'SOLD'>('AVAILABLE');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'AVAILABLE' | 'SOLD'>(
+    initialSearch ? 'ALL' : 'AVAILABLE'
+  );
   const [typeFilter, setTypeFilter] = useState<'ALL' | StockType>('ALL');
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  useEffect(() => {
+    if (searchTrigger && searchTrigger > 0 && initialSearch !== undefined) {
+      setSearch(initialSearch);
+      setPurityFilter('ALL');
+      setStatusFilter('ALL');
+      setTypeFilter('ALL');
+    }
+  }, [initialSearch, searchTrigger]);
 
   // Quick Restock modal for Bulk Trays
   const [restockTarget, setRestockTarget] = useState<StockItem | null>(null);
   const [restockAddPieces, setRestockAddPieces] = useState('10');
   const [restockAddGrams, setRestockAddGrams] = useState('5.000');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [qrPrintItems, setQrPrintItems] = useState<StockItem[] | null>(null);
+
+  const toggleTagSelection = (id: string) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(id) ? prev.filter((itemId) => itemId !== id) : [...prev, id]
+    );
+  };
+
+  const handleOpenQrTagSheet = (explicitItems?: StockItem[]) => {
+    if (explicitItems && explicitItems.length > 0) {
+      setQrPrintItems(explicitItems);
+      return;
+    }
+    if (selectedTagIds.length > 0) {
+      const selectedSet = new Set(selectedTagIds);
+      const chosen = stockItems.filter((s) => selectedSet.has(s.id) && s.stockType === 'TAGGED');
+      if (chosen.length > 0) {
+        setQrPrintItems(chosen);
+        return;
+      }
+    }
+    const availableTagged = stockItems.filter(
+      (s) => s.stockType === 'TAGGED' && s.status === 'AVAILABLE'
+    );
+    if (availableTagged.length === 0) {
+      onNotify?.('Add at least one AVAILABLE Tagged Piece to print QR labels.', 'info');
+      return;
+    }
+    setQrPrintItems(availableTagged);
+  };
 
   const handleOpenBulkImport = () => {
     setCsvFileName('');
@@ -795,6 +843,25 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => handleOpenQrTagSheet()}
+            className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap border-[#D4AF37]/70 bg-[#FEF9EC] px-3.5 py-2 text-xs font-bold text-[#785106] hover:bg-[#F5E6C4]/70 sm:text-sm"
+          >
+            <QrCode className="h-4 w-4 text-[#B8860B]" />
+            {selectedTagIds.length > 0
+              ? `Print QR Tags (${selectedTagIds.length})`
+              : 'Print QR Tags'}
+          </button>
+          {selectedTagIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedTagIds([])}
+              className="text-xs font-bold text-[#6E6354] underline hover:text-[#0B132B]"
+            >
+              Clear ({selectedTagIds.length})
+            </button>
+          )}
           <button
             type="button"
             onClick={handleOpenBulkImport}
@@ -1530,6 +1597,15 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
                           >
                             <td className="py-3 pl-5 pr-3 align-middle">
                               <div className="flex items-center gap-2.5">
+                                {item.stockType === 'TAGGED' && (
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedTagIds.includes(item.id)}
+                                    onChange={() => toggleTagSelection(item.id)}
+                                    title={`Select ${item.tagCode} for QR Tag Print`}
+                                    className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[#B8860B]"
+                                  />
+                                )}
                                 {item.photoBase64 ? (
                                   <img
                                     src={item.photoBase64}
@@ -1656,6 +1732,16 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
                                   >
                                     <RotateCcw className="h-3.5 w-3.5 text-[#B8860B]" />
                                     Restore
+                                  </button>
+                                )}
+                                {item.stockType === 'TAGGED' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenQrTagSheet([item])}
+                                    title={`Print QR Tag for ${item.tagCode}`}
+                                    className="btn-secondary inline-flex h-8 w-8 items-center justify-center"
+                                  >
+                                    <QrCode className="h-3.5 w-3.5 text-[#0B132B]" />
                                   </button>
                                 )}
                                 <button
@@ -1822,6 +1908,17 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
                               >
                                 <RotateCcw className="h-3.5 w-3.5 text-[#B8860B]" />
                                 Restore
+                              </button>
+                            )}
+                            {item.stockType === 'TAGGED' && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenQrTagSheet([item])}
+                                title={`Print QR Tag for ${item.tagCode}`}
+                                className="btn-secondary inline-flex h-9 items-center gap-1 px-2.5 text-xs font-bold"
+                              >
+                                <QrCode className="h-3.5 w-3.5 text-[#0B132B]" />
+                                QR
                               </button>
                             )}
                             <button
@@ -2134,6 +2231,13 @@ export const ReadyStockTab: React.FC<ReadyStockTabProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {qrPrintItems && qrPrintItems.length > 0 && (
+        <QrTagSheetModal
+          items={qrPrintItems}
+          settings={settings}
+          onClose={() => setQrPrintItems(null)}
+        />
       )}
     </div>
   );

@@ -111,27 +111,50 @@ export function saveDraftInvoice(draft: Invoice | null): void {
   }
 }
 
+export const DEFAULT_GAS_WEB_APP_URL =
+  'https://script.google.com/macros/s/AKfycbyE6oA9pXYwbbQEK8xd24maUjvyjMGyEchsTUH_EVvuZC4qgvi1MPG1YP_sH4TSvV48/exec';
+
+const LEGACY_PLACEHOLDER_ADDRESS = '42 Sonar Patti, Bowbazar, Kolkata - 700012';
+const LEGACY_PLACEHOLDER_PHONE = '9830012345';
+const LEGACY_PLACEHOLDER_BIS = 'HM/C-71904821';
+
+/**
+ * Normalizes a Google Apps Script Web App URL by trimming whitespace and stripping
+ * any multi-account path segment such as `/u/0/` or `/u/3/` (e.g.
+ * `https://script.google.com/macros/u/3/s/.../exec` -> `https://script.google.com/macros/s/.../exec`).
+ */
+export function sanitizeGasUrl(url?: string | null): string {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return '';
+  let cleaned = trimmed.replace(/(\/macros)\/u\/\d+(\/s\/)/i, '$1$2');
+  if (/script\.google\.com/i.test(cleaned)) {
+    cleaned = cleaned.replace(/\/u\/\d+\//i, '/');
+  }
+  return cleaned;
+}
+
 export function getStoredGasUrl(): string {
   try {
-    const direct = (localStorage.getItem(GAS_URL_KEY) || '').trim();
+    const direct = sanitizeGasUrl(localStorage.getItem(GAS_URL_KEY));
     if (direct) return direct;
     const rawSettings =
       localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(LEGACY_SETTINGS_KEY);
     if (rawSettings) {
       const parsed = JSON.parse(rawSettings);
-      if (parsed && typeof parsed.gasWebAppUrl === 'string' && parsed.gasWebAppUrl.trim()) {
-        return parsed.gasWebAppUrl.trim();
+      if (parsed && typeof parsed.gasWebAppUrl === 'string') {
+        const cleaned = sanitizeGasUrl(parsed.gasWebAppUrl);
+        if (cleaned) return cleaned;
       }
     }
-    return '';
+    return DEFAULT_GAS_WEB_APP_URL;
   } catch {
-    return '';
+    return DEFAULT_GAS_WEB_APP_URL;
   }
 }
 
 export function setStoredGasUrl(url: string): void {
   try {
-    const clean = (url || '').trim();
+    const clean = sanitizeGasUrl(url);
     if (clean) {
       localStorage.setItem(GAS_URL_KEY, clean);
     } else {
@@ -143,16 +166,16 @@ export function setStoredGasUrl(url: string): void {
 }
 
 export const DEFAULT_SETTINGS: ShopSettings = {
-  gasWebAppUrl: '',
+  gasWebAppUrl: DEFAULT_GAS_WEB_APP_URL,
   shopLogoBase64: '',
   shopName: 'New Swarna Mandir',
   shopNameBn: 'নিউ স্বর্ণ মন্দির',
   shopPrefix: 'NSM',
   tagline: 'BIS Hallmarked 916 Gold, Silver & Certified Diamond Jewellery',
-  address: '42 Sonar Patti, Bowbazar, Kolkata - 700012',
-  phone: '9830012345',
+  address: '237 M.G. Road, Charial Rath-tola, Budge Budge, Kolkata - 700137',
+  phone: '9836780445',
   gstin: '19AABCS1234F1Z5',
-  bisHuidRegNo: 'HM/C-71904821',
+  bisHuidRegNo: 'HM/C-5191920120',
   defaultGold24kRate: 7915,
   defaultGold22kRate: 7250,
   defaultGold18kRate: 6095,
@@ -363,13 +386,23 @@ export function loadSettings(): ShopSettings {
           : DEFAULT_SETTINGS.shopName,
       shopNameBn: parsed.shopNameBn ?? DEFAULT_SETTINGS.shopNameBn,
       address:
-        typeof parsed.address === 'string' && parsed.address.trim()
+        typeof parsed.address === 'string' &&
+        parsed.address.trim() &&
+        parsed.address.trim() !== LEGACY_PLACEHOLDER_ADDRESS
           ? parsed.address
           : DEFAULT_SETTINGS.address,
       phone:
-        typeof parsed.phone === 'string' && parsed.phone.trim()
+        typeof parsed.phone === 'string' &&
+        parsed.phone.trim() &&
+        parsed.phone.trim() !== LEGACY_PLACEHOLDER_PHONE
           ? parsed.phone
           : DEFAULT_SETTINGS.phone,
+      bisHuidRegNo:
+        typeof parsed.bisHuidRegNo === 'string' &&
+        parsed.bisHuidRegNo.trim() &&
+        parsed.bisHuidRegNo.trim() !== LEGACY_PLACEHOLDER_BIS
+          ? parsed.bisHuidRegNo
+          : DEFAULT_SETTINGS.bisHuidRegNo,
       defaultGold24kRate:
         parsed.defaultGold24kRate !== undefined && Number(parsed.defaultGold24kRate) > 0
           ? Number(parsed.defaultGold24kRate)
@@ -439,13 +472,27 @@ export function loadSettings(): ShopSettings {
           ? parsed.schemeTerms
           : DEFAULT_SETTINGS.schemeTerms,
       shopPrefix: (parsed.shopPrefix || DEFAULT_SETTINGS.shopPrefix).trim().toUpperCase(),
-      gasWebAppUrl: gasUrl || parsed.gasWebAppUrl || '',
+      gasWebAppUrl:
+        sanitizeGasUrl(gasUrl) ||
+        sanitizeGasUrl(parsed.gasWebAppUrl) ||
+        DEFAULT_GAS_WEB_APP_URL,
       enableBondhoki: parsed.enableBondhoki !== undefined ? Boolean(parsed.enableBondhoki) : true,
       enableScheme: parsed.enableScheme !== undefined ? Boolean(parsed.enableScheme) : true,
+      lastWipedAt:
+        typeof parsed.lastWipedAt === 'string' && parsed.lastWipedAt.trim()
+          ? parsed.lastWipedAt.trim()
+          : undefined,
     };
-    // Migrate legacy key into permanent lj_shop_settings key automatically
-    if (!localStorage.getItem(SETTINGS_KEY)) {
+    // Migrate legacy key or upgraded defaults into permanent lj_shop_settings key automatically
+    if (
+      !localStorage.getItem(SETTINGS_KEY) ||
+      parsed.gasWebAppUrl !== hydrated.gasWebAppUrl ||
+      parsed.address !== hydrated.address ||
+      parsed.phone !== hydrated.phone ||
+      parsed.bisHuidRegNo !== hydrated.bisHuidRegNo
+    ) {
       safeSetItem(SETTINGS_KEY, JSON.stringify(hydrated));
+      setStoredGasUrl(hydrated.gasWebAppUrl);
     }
     return hydrated;
   } catch {
@@ -463,7 +510,11 @@ export function mergeRemoteSettingsSafely(
   gasUrl: string
 ): ShopSettings {
   if (!remote || typeof remote !== 'object') {
-    return { ...local, gasWebAppUrl: gasUrl || local.gasWebAppUrl };
+    return {
+      ...local,
+      gasWebAppUrl:
+        sanitizeGasUrl(gasUrl) || sanitizeGasUrl(local.gasWebAppUrl) || DEFAULT_GAS_WEB_APP_URL,
+    };
   }
   const next: ShopSettings = { ...local };
   const nonEmptyStringFields: Array<keyof ShopSettings> = [
@@ -483,6 +534,14 @@ export function mergeRemoteSettingsSafely(
   for (const field of nonEmptyStringFields) {
     const val = remote[field];
     if (typeof val === 'string' && val.trim().length > 0) {
+      const trimmedVal = val.trim();
+      if (
+        (field === 'address' && trimmedVal === LEGACY_PLACEHOLDER_ADDRESS) ||
+        (field === 'phone' && trimmedVal === LEGACY_PLACEHOLDER_PHONE) ||
+        (field === 'bisHuidRegNo' && trimmedVal === LEGACY_PLACEHOLDER_BIS)
+      ) {
+        continue;
+      }
       (next as unknown as Record<string, unknown>)[field] = val;
     }
   }
@@ -538,13 +597,32 @@ export function mergeRemoteSettingsSafely(
   if (remote.enableScheme !== undefined) {
     next.enableScheme = Boolean(remote.enableScheme);
   }
-  next.gasWebAppUrl = (gasUrl || remote.gasWebAppUrl || local.gasWebAppUrl || '').trim();
+  const localWipeMs = local.lastWipedAt ? Date.parse(local.lastWipedAt) || 0 : 0;
+  const remoteWipeMs =
+    typeof remote.lastWipedAt === 'string' && remote.lastWipedAt.trim()
+      ? Date.parse(remote.lastWipedAt) || 0
+      : 0;
+  if (remoteWipeMs > localWipeMs && typeof remote.lastWipedAt === 'string') {
+    next.lastWipedAt = remote.lastWipedAt.trim();
+  } else if (localWipeMs > 0 && local.lastWipedAt) {
+    next.lastWipedAt = local.lastWipedAt;
+  }
+  next.gasWebAppUrl =
+    sanitizeGasUrl(gasUrl) ||
+    sanitizeGasUrl(remote.gasWebAppUrl) ||
+    sanitizeGasUrl(local.gasWebAppUrl) ||
+    DEFAULT_GAS_WEB_APP_URL;
   return next;
 }
 
 export function saveSettings(settings: ShopSettings): void {
-  setStoredGasUrl(settings.gasWebAppUrl);
-  safeSetItem(SETTINGS_KEY, JSON.stringify(settings));
+  const sanitizedUrl = sanitizeGasUrl(settings.gasWebAppUrl) || DEFAULT_GAS_WEB_APP_URL;
+  const normalized: ShopSettings = {
+    ...settings,
+    gasWebAppUrl: sanitizedUrl,
+  };
+  setStoredGasUrl(sanitizedUrl);
+  safeSetItem(SETTINGS_KEY, JSON.stringify(normalized));
 }
 
 export function loadBills(): Invoice[] {

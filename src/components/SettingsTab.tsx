@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Building2,
   Calculator,
   Check,
@@ -13,6 +14,7 @@ import {
   FileSpreadsheet,
   FileText,
   KeyRound,
+  Lock,
   Pencil,
   RefreshCw,
   Save,
@@ -22,6 +24,7 @@ import {
   Upload,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import {
   AppUser,
@@ -33,6 +36,7 @@ import {
   KarigorEntry,
   PrintSize,
   RateHistoryEntry,
+  SessionUser,
   ShopSettings,
   StaffPermissionKey,
   StockItem,
@@ -52,7 +56,13 @@ import {
 } from '../utils/excelMigration';
 import { GAS_TEMPLATE_CODE, GasTestResult, testGasGetAllData } from '../utils/gasSync';
 import { compressImageFileToBase64, estimateBase64Kb } from '../utils/imageCompression';
-import { downloadFullJsonBackup, setStoredGasUrl } from '../utils/storage';
+import { hashPassword, verifyPassword } from '../utils/passwordHash';
+import {
+  DEFAULT_GAS_WEB_APP_URL,
+  downloadFullJsonBackup,
+  sanitizeGasUrl,
+  setStoredGasUrl,
+} from '../utils/storage';
 
 interface SettingsTabProps {
   bills: Invoice[];
@@ -64,6 +74,7 @@ interface SettingsTabProps {
   karigorEntries?: KarigorEntry[];
   cashOutflows?: CashOutflowEntry[];
   users: AppUser[];
+  currentUser: SessionUser;
   settings: ShopSettings;
   onSaveSettings: (nextSettings: ShopSettings) => Promise<void>;
   onSaveUsers: (nextUsers: AppUser[]) => Promise<void>;
@@ -75,7 +86,7 @@ interface SettingsTabProps {
     openingDueBills: Invoice[];
     orderBills: Invoice[];
   }) => Promise<void>;
-  onClearAllData: () => void;
+  onClearAllData: () => Promise<void>;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
@@ -128,6 +139,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   karigorEntries = [],
   cashOutflows = [],
   users,
+  currentUser,
   settings,
   onSaveSettings,
   onSaveUsers,
@@ -144,7 +156,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [testResult, setTestResult] = useState<GasTestResult | null>(null);
   const [showScriptCode, setShowScriptCode] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
+
+  // Admin-Password-Protected Go-Live Sample Data Wipe Modal state
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetAdminPassword, setResetAdminPassword] = useState('');
+  const [resetConfirmedCheck, setResetConfirmedCheck] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resettingData, setResettingData] = useState(false);
 
   // 4-Dataset Excel / CSV Master Migration Importer state
   const [migrationDataset, setMigrationDataset] = useState<MigrationDatasetType>('AUTO');
@@ -260,9 +278,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         quality: 0.6,
         maxBytes: 24500,
       });
-      setFormSettings((prev) => ({ ...prev, shopLogoBase64: compressed }));
+      const updatedSettings: ShopSettings = {
+        ...formSettings,
+        shopLogoBase64: compressed,
+      };
+      setFormSettings(updatedSettings);
       const kb = estimateBase64Kb(compressed);
-      onNotify?.(`Shop logo optimized (${kb} KB) for fast PDF & Sheet sync.`, 'success');
+      onNotify?.(`Shop logo optimized (${kb} KB). Syncing to Google Sheet...`, 'info');
+      await onSaveSettings(updatedSettings);
     } catch (err) {
       onNotify?.(
         err instanceof Error ? err.message : 'Failed to process logo image.',
@@ -273,14 +296,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
+  const handleRemoveLogo = async () => {
+    const updatedSettings: ShopSettings = { ...formSettings, shopLogoBase64: '' };
+    setFormSettings(updatedSettings);
+    await onSaveSettings(updatedSettings);
+  };
+
   const handleGasUrlInput = (val: string) => {
-    setStoredGasUrl(val);
-    setFormSettings((prev) => ({ ...prev, gasWebAppUrl: val }));
-    onGasUrlChange(val);
+    const cleaned = sanitizeGasUrl(val);
+    setStoredGasUrl(cleaned);
+    setFormSettings((prev) => ({ ...prev, gasWebAppUrl: cleaned }));
+    onGasUrlChange(cleaned);
   };
 
   const handleTestConnection = async () => {
-    const cleanUrl = formSettings.gasWebAppUrl.trim();
+    const cleanUrl = sanitizeGasUrl(formSettings.gasWebAppUrl) || DEFAULT_GAS_WEB_APP_URL;
     if (!cleanUrl) {
       setTestResult({
         ok: false,
@@ -290,6 +320,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       });
       return;
     }
+    setFormSettings((prev) => ({ ...prev, gasWebAppUrl: cleanUrl }));
     setStoredGasUrl(cleanUrl);
     setTestingConn(true);
     setTestResult(null);
@@ -304,9 +335,64 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const handleSaveFormSettings = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setSavingSettings(true);
-    setStoredGasUrl(formSettings.gasWebAppUrl);
-    await onSaveSettings(formSettings);
+    const cleanUrl = sanitizeGasUrl(formSettings.gasWebAppUrl) || DEFAULT_GAS_WEB_APP_URL;
+    const normalizedForm: ShopSettings = { ...formSettings, gasWebAppUrl: cleanUrl };
+    setFormSettings(normalizedForm);
+    setStoredGasUrl(cleanUrl);
+    await onSaveSettings(normalizedForm);
     setSavingSettings(false);
+  };
+
+  const openResetModal = () => {
+    setResetAdminPassword('');
+    setResetConfirmedCheck(false);
+    setResetError(null);
+    setResetModalOpen(true);
+  };
+
+  const handleConfirmGoLiveWipe = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const activeAdminAccount =
+      users.find(
+        (u) =>
+          u.role === 'ADMIN' &&
+          (u.id === currentUser.id ||
+            u.username.trim().toLowerCase() === currentUser.username.trim().toLowerCase())
+      ) || users.find((u) => u.role === 'ADMIN');
+
+    if (!activeAdminAccount) {
+      setResetError('Active Admin account not found. Please re-login as Admin.');
+      return;
+    }
+    if (!resetAdminPassword.trim()) {
+      setResetError('Please enter your current active Admin password.');
+      return;
+    }
+    const { valid: adminPasswordValid } = await verifyPassword(
+      resetAdminPassword,
+      activeAdminAccount.password
+    );
+    if (!adminPasswordValid) {
+      setResetError(
+        `Incorrect Admin password for "${activeAdminAccount.username}". Please enter your current active Admin password.`
+      );
+      return;
+    }
+    if (!resetConfirmedCheck) {
+      setResetError('Please check the confirmation box before wiping test data.');
+      return;
+    }
+
+    setResetError(null);
+    setResettingData(true);
+    try {
+      await onClearAllData();
+      setResetModalOpen(false);
+      setResetAdminPassword('');
+      setResetConfirmedCheck(false);
+    } finally {
+      setResettingData(false);
+    }
   };
 
   const handleToggleModule = async (field: 'enableBondhoki' | 'enableScheme') => {
@@ -326,10 +412,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const handleChangeAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const adminUser = users.find((u) => u.role === 'ADMIN');
+    const adminUser =
+      users.find(
+        (u) =>
+          u.role === 'ADMIN' &&
+          (u.id === currentUser.id ||
+            u.username.trim().toLowerCase() === currentUser.username.trim().toLowerCase())
+      ) || users.find((u) => u.role === 'ADMIN');
     if (!adminUser) return;
 
-    if (currentAdminPwd !== adminUser.password) {
+    const { valid: currentValid } = await verifyPassword(currentAdminPwd, adminUser.password);
+    if (!currentValid) {
       setAdminPwdError('Current Admin password does not match.');
       return;
     }
@@ -344,15 +437,16 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
     setAdminPwdError(null);
     setSavingUsers(true);
+    const hashedNewPwd = await hashPassword(newAdminPwd);
     const nextUsers = users.map((u) =>
-      u.id === adminUser.id ? { ...u, password: newAdminPwd } : u
+      u.id === adminUser.id ? { ...u, password: hashedNewPwd } : u
     );
     await onSaveUsers(nextUsers);
     setCurrentAdminPwd('');
     setNewAdminPwd('');
     setConfirmAdminPwd('');
     setSavingUsers(false);
-    onNotify?.('Admin password updated successfully!', 'success');
+    onNotify?.('Admin password updated securely!', 'success');
   };
 
   const handleAddSalesperson = async (e: React.FormEvent) => {
@@ -374,12 +468,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
     setUserFormError(null);
     setSavingUsers(true);
+    const hashedPassword = await hashPassword(cleanPassword);
     const tabsToSave = salesAllowedTabs.length > 0 ? [...salesAllowedTabs] : ['new-bill' as StaffPermissionKey];
     const newSalesperson: AppUser = {
       id: `user-${Date.now()}`,
       fullName: cleanFullName,
       username: cleanUsername,
-      password: cleanPassword,
+      password: hashedPassword,
       role: 'SALESPERSON',
       allowedTabs: tabsToSave,
       AllowedTabs: tabsToSave,
@@ -556,7 +651,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     {formSettings.shopLogoBase64 && (
                       <button
                         type="button"
-                        onClick={() => setFormSettings({ ...formSettings, shopLogoBase64: '' })}
+                        onClick={handleRemoveLogo}
                         className="text-xs font-semibold text-red-600 hover:underline"
                       >
                         Remove logo
@@ -1463,7 +1558,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   )}
                 </div>
 
-                {/* Danger Zone: Reset Local Bills */}
+                {/* Save Sync URL + Danger Zone Go-Live Wipe */}
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8DFD1] pt-4">
                   <button
                     type="button"
@@ -1475,39 +1570,32 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     Save Sync URL
                   </button>
 
-                  {confirmClear ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-red-700">
-                        Clear all local bills &amp; customers?
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClearAllData();
-                          setConfirmClear(false);
-                        }}
-                        className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
-                      >
-                        Yes, Clear Data
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmClear(false)}
-                        className="rounded-lg border border-[#E8DFD1] px-3 py-1.5 text-xs font-semibold text-[#5C5346] hover:bg-[#FAF7F2]"
-                      >
-                        Cancel
-                      </button>
+                  <span className="text-[11px] font-medium text-[#6E6354]">
+                    Multi-account paths like <code className="rounded bg-[#FAF7F2] px-1">/u/0/</code> are stripped automatically.
+                  </span>
+                </div>
+
+                {/* Danger Zone: Admin-Password-Protected Go-Live Sample Data Reset */}
+                <div className="mt-5 rounded-xl border border-red-200 bg-red-50/70 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-sm font-bold text-red-900">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                        Danger Zone · Go-Live Clean Wipe
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-red-800/90">
+                        Ready to start live counter billing? Permanently clear all sample &amp; test Bills, Orders, Customers, Stock, Bondhoki, Schemes, and Cash Outflows across this device and Google Sheets. Your Showroom Settings, Shop Logo, Google Sheet URL, and Admin/Staff accounts remain completely untouched.
+                      </p>
                     </div>
-                  ) : (
                     <button
                       type="button"
-                      onClick={() => setConfirmClear(true)}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6E6354] hover:text-red-600"
+                      onClick={openResetModal}
+                      className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-lg border border-red-300 bg-red-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition-colors hover:bg-red-700"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      Reset Local Bills Data
+                      Reset All Sample / Test Data (Go-Live Wipe)
                     </button>
-                  )}
+                  </div>
                 </div>
               </section>
 
@@ -1968,6 +2056,117 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           )}
         </div>
       </div>
+
+      {/* Admin-Password-Protected Go-Live Sample Data Reset Modal */}
+      {resetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/70 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="go-live-reset-title"
+        >
+          <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-red-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-red-100 bg-red-50 px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-red-600 text-white">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3
+                    id="go-live-reset-title"
+                    className="font-display text-lg font-bold text-red-950"
+                  >
+                    Reset All Sample / Test Data
+                  </h3>
+                  <p className="text-[11px] font-semibold text-red-700">
+                    Go-Live Wipe · Admin Password Required
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !resettingData && setResetModalOpen(false)}
+                className="rounded-lg p-1.5 text-red-700 hover:bg-red-100"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmGoLiveWipe} className="space-y-4 p-5">
+              <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs leading-relaxed text-amber-950">
+                <p className="font-bold">What will be wiped (PC/Mobile + Google Sheet):</p>
+                <p className="mt-1">
+                  All Bills, Advance Orders, Customers, Ready Stock, Bondhoki Loans, Swarna Sanchay Schemes, Rate History, Karigor Entries, Cash Outflows, and Unsaved Drafts.
+                </p>
+                <p className="mt-2 font-bold text-emerald-900">
+                  Preserved safely: Showroom Profile, Shop Logo, Google Sheet Sync URL, and all Admin/Staff login accounts.
+                </p>
+              </div>
+
+              <div>
+                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-[#0B132B]">
+                  <Lock className="h-3.5 w-3.5 text-red-600" />
+                  Enter Current Active Admin Password ({currentUser.username})
+                </label>
+                <input
+                  type="password"
+                  value={resetAdminPassword}
+                  onChange={(e) => {
+                    setResetAdminPassword(e.target.value);
+                    if (resetError) setResetError(null);
+                  }}
+                  placeholder="Type your current Admin password..."
+                  autoComplete="current-password"
+                  autoFocus
+                  className="input-luxury h-11 w-full rounded-xl px-3.5 text-sm font-medium"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] p-3 text-xs leading-relaxed text-[#0B132B]">
+                <input
+                  type="checkbox"
+                  checked={resetConfirmedCheck}
+                  onChange={(e) => {
+                    setResetConfirmedCheck(e.target.checked);
+                    if (resetError) setResetError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-red-600"
+                />
+                <span className="font-medium">
+                  I understand this will permanently delete all test Bills, Orders, Customers, Stock, Bondhoki, Schemes, and Cash Outflows from this device AND Google Sheets (Settings &amp; Admin login will be kept).
+                </span>
+              </label>
+
+              {resetError && (
+                <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-semibold text-red-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                  <span>{resetError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-[#E8DFD1] pt-3">
+                <button
+                  type="button"
+                  disabled={resettingData}
+                  onClick={() => setResetModalOpen(false)}
+                  className="btn-secondary inline-flex h-10 items-center px-4 text-xs font-bold disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={resettingData || !resetAdminPassword.trim() || !resetConfirmedCheck}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-red-600 px-4 text-xs font-bold text-white shadow-sm transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {resettingData ? 'Wiping Test Data...' : 'Permanently Wipe Test Data'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -6,6 +6,7 @@ import {
   buildWhatsAppUrl,
   formatDateDisplay,
   formatRs,
+  getDefaultHsnForMetal,
   getInvoiceCashReceivedTotal,
   getMetalDisplayLabel,
   normalizeOldExchangeItems,
@@ -13,7 +14,11 @@ import {
   numberToIndianWords,
   round3,
 } from '../utils/calculations';
-import { buildMultiPagePdfFromElement } from '../utils/printHelper';
+import {
+  buildMultiPagePdfFromElement,
+  isInEmbeddedIframe,
+  openPrintPopupFallback,
+} from '../utils/printHelper';
 
 export type InvoicePrintLanguage = 'en' | 'bn';
 
@@ -35,7 +40,10 @@ function openExternalLinkSafely(url: string): void {
 
 /**
  * Triggers the browser's Pure Vector Print / Save-as-PDF engine synchronously inside the click gesture.
- * Calling window.print() synchronously preserves user-activation on mobile browsers & iframes.
+ * Primary action: synchronous window.print().
+ * Automatic iframe-sandbox fallback: if inside an embedded iframe (window.self !== window.top)
+ * or if window.print() is blocked, opens a clean about:blank print popup containing the cloned
+ * #invoice-print-area + print stylesheet and triggers popup.print() automatically.
  */
 export function triggerVectorInvoicePrint(
   invoiceNumber: string,
@@ -46,7 +54,8 @@ export function triggerVectorInvoicePrint(
   const prevTitle = document.title;
   const safeInv = (invoiceNumber || 'Invoice').replace(/[^a-zA-Z0-9_-]/g, '_');
   const layoutSuffix = size === 'A5' ? 'A4_Half' : 'A4_Full';
-  document.title = `${safeInv}_${layoutSuffix}`;
+  const docTitle = `${safeInv}_${layoutSuffix}`;
+  document.title = docTitle;
   document.body.classList.add('printing-invoice-active');
 
   let cleaned = false;
@@ -66,10 +75,37 @@ export function triggerVectorInvoicePrint(
     );
   }
 
+  let nativeBeforePrintFired = false;
+  const onBeforePrint = () => {
+    nativeBeforePrintFired = true;
+  };
+  window.addEventListener('beforeprint', onBeforePrint, { once: true });
+
+  const inIframe = isInEmbeddedIframe();
+  let printBlocked = false;
+
+  // Primary action: synchronous native window.print()
   try {
     window.print();
   } catch {
-    onNotify?.('Browser print dialog was blocked. Please use Save PDF instead.', 'error');
+    printBlocked = true;
+  } finally {
+    window.removeEventListener('beforeprint', onBeforePrint);
+  }
+
+  // Automatic iframe-sandbox fallback: open clean about:blank print popup with cloned #invoice-print-area
+  if (printBlocked || (inIframe && !nativeBeforePrintFired)) {
+    const printNode =
+      document.getElementById('invoice-print-area') ||
+      document.getElementById('invoice-preview-sheet');
+    openPrintPopupFallback(printNode, {
+      title: docTitle,
+      pageSize: 'A4',
+      marginMm: 6,
+      onNotify,
+    });
+    cleanup();
+    return;
   }
 
   // Fallback cleanup in case afterprint does not fire in embedded preview
@@ -135,7 +171,17 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
   showCutGuide = true,
 }) => {
   const isHalf = size === 'A5';
-  const isMultiItem = invoice.items.length > 4;
+  const exchangeRowCount =
+    Array.isArray(invoice.oldExchangeItems) && invoice.oldExchangeItems.length > 0
+      ? invoice.oldExchangeItems.length
+      : Number(invoice.oldExchange?.grossWeight) > 0
+        ? 1
+        : 0;
+  const extraPaymentRows = Math.max(
+    0,
+    (Array.isArray(invoice.paymentHistory) ? invoice.paymentHistory.length : 0) - 1
+  );
+  const isMultiItem = invoice.items.length + exchangeRowCount + extraPaymentRows > 4;
   const useCompactHalf = isHalf && !isMultiItem;
   const isBn = printLang === 'bn';
   const isTaxInvoice = invoice.billMode === 'TAX_INVOICE';
@@ -644,6 +690,9 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                         </div>
                         <div style={{ fontSize: isHalf ? '7.5px' : '8.2px', color: '#5C5346' }}>
                           {metalLabel}
+                          {isTaxInvoice
+                            ? ` · HSN: ${item.hsnCode || getDefaultHsnForMetal(item.metalCategory)}`
+                            : ''}
                           {item.huidCode ? ` · HUID: ${item.huidCode}` : ''}
                           {item.sizeNote?.trim() ? ` · ${item.sizeNote.trim()}` : ''}
                         </div>
@@ -1255,7 +1304,9 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   onNotify,
 }) => {
   const [size, setSize] = useState<PrintSize>(initialSize);
-  const [printLang, setPrintLang] = useState<InvoicePrintLanguage>('en');
+  const [printLang, setPrintLang] = useState<InvoicePrintLanguage>(
+    settings.reminderLanguage === 'bn' ? 'bn' : 'en'
+  );
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [fitToScreen, setFitToScreen] = useState(true);
   const [previewWidth, setPreviewWidth] = useState<number>(() =>
@@ -1267,7 +1318,8 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
 
   useEffect(() => {
     setSize(initialSize);
-  }, [initialSize, invoice?.invoiceNumber]);
+    setPrintLang(settings.reminderLanguage === 'bn' ? 'bn' : 'en');
+  }, [initialSize, invoice?.invoiceNumber, settings.reminderLanguage]);
 
   useEffect(() => {
     if (!invoice) return;
@@ -1307,7 +1359,17 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   if (!invoice) return null;
 
   const isHalf = size === 'A5';
-  const isMultiItem = invoice.items.length > 4;
+  const exchangeRowCount =
+    Array.isArray(invoice.oldExchangeItems) && invoice.oldExchangeItems.length > 0
+      ? invoice.oldExchangeItems.length
+      : Number(invoice.oldExchange?.grossWeight) > 0
+        ? 1
+        : 0;
+  const extraPaymentRows = Math.max(
+    0,
+    (Array.isArray(invoice.paymentHistory) ? invoice.paymentHistory.length : 0) - 1
+  );
+  const isMultiItem = invoice.items.length + exchangeRowCount + extraPaymentRows > 4;
   // 190mm at 96dpi ≈ 718px + 16px card padding = 734px
   const naturalSheetWidthPx = 734;
   const needsMobileScale = previewWidth < naturalSheetWidthPx + 16;

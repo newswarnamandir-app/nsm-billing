@@ -50,6 +50,7 @@ interface BondhokiTabProps {
   isAdmin: boolean;
   initialStatusFilter?: 'ACTIVE' | 'RELEASED' | 'ALL';
   openNewTrigger?: number;
+  onConsumeNewTrigger?: () => void;
   onSaveLoan: (loan: BondhokiLoan) => Promise<void>;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
 }
@@ -89,7 +90,7 @@ const METALS: BondhokiMetal[] = ['Gold 22K', 'Gold 18K', 'Gold 14K', 'Silver'];
 const PAYMENT_MODES: PaymentMode[] = ['Cash', 'UPI', 'Card', 'Bank Transfer'];
 
 function addMonthsIso(isoDate: string, months: number): string {
-  const d = new Date(`${isoDate}T00:00:00`);
+  const d = new Date(`${isoDate}T00:00:00+05:30`);
   if (Number.isNaN(d.getTime())) return isoDate;
   d.setMonth(d.getMonth() + months);
   return formatDateIST(d);
@@ -102,6 +103,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
   isAdmin,
   initialStatusFilter,
   openNewTrigger,
+  onConsumeNewTrigger,
   onSaveLoan,
   onNotify,
 }) => {
@@ -143,6 +145,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
   useEffect(() => {
     if (openNewTrigger && openNewTrigger > 0) {
       openNewLoanModal();
+      onConsumeNewTrigger?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openNewTrigger]);

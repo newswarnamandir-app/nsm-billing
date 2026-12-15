@@ -8,6 +8,7 @@ import {
   FileText,
   Landmark,
   Plus,
+  Printer,
   Scale,
   Settings,
   ShieldAlert,
@@ -16,6 +17,7 @@ import {
   Trash2,
   Wallet,
 } from 'lucide-react';
+import { GallaClosingSlipModal } from './GallaClosingSlipModal';
 import {
   Bar,
   BarChart,
@@ -136,6 +138,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const [selectedYear, setSelectedYear] = useState<string>('ALL');
   const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [closingSlipOpen, setClosingSlipOpen] = useState(false);
 
   const availableYears = useMemo(() => {
     const years = new Set<string>([todayIso.slice(0, 4)]);
@@ -149,12 +152,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   }, [bills, bondhokiLoans, todayIso]);
 
   // Daily Galla (Cashbox) accurately reconciles exact Net Cash in Drawer vs UPI / Bank Transfer / Card
-  // Formula: (Opening Cash + Cash Sales + Cash Due Recovered + Cash Scheme Installments + Cash Bondhoki Repaid)
+  // Formula: (Opening Cash + Cash Sales + Order Advances + Cash Due Recovered + Cash Scheme Installments + Cash Bondhoki Repaid)
   //        - (Bondhoki Cash Lent + Shop Expenses + Owner Personal Withdrawals + Order Cash Refunds)
   const dailyGalla = useMemo(() => {
     const buckets = { cash: 0, upi: 0, bank: 0, card: 0, other: 0 };
     const openingCash = Math.max(0, round2(Number(settings.openingCashBalance) || 0));
     let cashSales = 0;
+    let cashOrderAdvances = 0;
     let cashDueRecovered = 0;
     let cashSchemeInstallments = 0;
     let cashBondhokiCollected = 0;
@@ -177,17 +181,18 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     }
 
     for (const bill of bills) {
-      if (
-        bill.status === 'CANCELLED' ||
-        isConvertedOrderInvoice(bill) ||
-        isAdvanceOrderInvoice(bill)
-      ) {
+      // Skip CANCELLED bills and CONVERTED orders (their carried-forward pay-ord-adv-* entries
+      // already live on the converted Final Bill, preventing any double-counting).
+      if (bill.status === 'CANCELLED' || isConvertedOrderInvoice(bill)) {
         continue;
       }
+      const isOrder = isAdvanceOrderInvoice(bill);
       const isOpening = isOpeningDueInvoice(bill);
       const history = normalizePaymentHistory(bill);
       for (const entry of history) {
-        const isInitialEntry = (entry.id || '').startsWith('pay-init-');
+        const entryId = entry.id || '';
+        const isInitialEntry = entryId.startsWith('pay-init-');
+        const isOrderAdvanceEntry = isOrder || entryId.startsWith('pay-ord-adv-');
         if (isOpening && isInitialEntry) continue;
         if (entry.date !== gallaDate) continue;
         const amt = Number(entry.amount) || 0;
@@ -195,7 +200,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         const entryMode: PaymentMode = entry.mode || 'Cash';
         addToGallaBucket(buckets, entryMode, amt);
         if (entryMode === 'Cash') {
-          if (!isOpening && isInitialEntry) {
+          if (isOrderAdvanceEntry) {
+            cashOrderAdvances = round2(cashOrderAdvances + amt);
+          } else if (!isOpening && isInitialEntry) {
             cashSales = round2(cashSales + amt);
           } else {
             cashDueRecovered = round2(cashDueRecovered + amt);
@@ -262,7 +269,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         let deductibleRefund = amt;
         if (exp.referenceNo) {
           const refBill = billsByNo.get(exp.referenceNo);
-          if (refBill && (refBill.status === 'CANCELLED' || isAdvanceOrderInvoice(refBill))) {
+          // Only offset same-day cash inflow when the linked bill is CANCELLED (so its inflow was excluded above)
+          if (refBill && refBill.status === 'CANCELLED') {
             if (!sameDayRefundOffsetRemaining.has(refBill.invoiceNumber)) {
               const sameDayCashOnRef = normalizePaymentHistory(refBill)
                 .filter((p) => p.date === gallaDate && (p.mode || 'Cash') === 'Cash')
@@ -283,7 +291,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     }
 
     const totalCashInflow = round2(
-      cashSales + cashDueRecovered + cashSchemeInstallments + cashBondhokiCollected
+      cashSales +
+        cashOrderAdvances +
+        cashDueRecovered +
+        cashSchemeInstallments +
+        cashBondhokiCollected
     );
     const totalCashOutflow = round2(
       cashBondhokiDisbursed + cashShopExpenses + cashOwnerDrawings + cashOrderRefunds
@@ -298,6 +310,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       ...buckets,
       openingCash,
       cashSales,
+      cashOrderAdvances,
       cashDueRecovered,
       cashSchemeInstallments,
       cashBondhokiCollected,
@@ -780,23 +793,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header & Filters + CA Tax Ledger & Universal Export Buttons */}
-      <section className="luxury-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 sm:p-5">
-        <div>
-          <h2 className="font-display text-xl font-bold text-[#0B132B]">
-            Executive Showroom Dashboard
-          </h2>
-          <p className="text-xs text-[#6E6354]">
-            Daily Galla cashbox breakdown, CA tax ledger, sales revenue, Bondhoki portfolio, and Swarna Sanchay metrics
-          </p>
-        </div>
-
+    <div className="space-y-5">
+      {/* Compact Period Filters & CA Tax Ledger Export Strip (Heading lives in ModulePageBanner above) */}
+      <section className="luxury-card flex flex-wrap items-center justify-between gap-2.5 rounded-2xl p-3 sm:p-4">
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
-            className="h-10 rounded-lg border border-[#E8DFD1] bg-[#FAF7F2]/60 px-3 text-xs font-semibold text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
+            aria-label="Filter dashboard by month"
+            className="h-9 rounded-lg border border-[#E8DFD1] bg-[#FAF7F2]/60 px-3 text-xs font-semibold text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none sm:h-10"
           >
             <option value="ALL">All Months</option>
             {MONTH_NAMES.map((name, idx) => {
@@ -812,7 +817,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           <select
             value={selectedYear}
             onChange={(e) => setSelectedYear(e.target.value)}
-            className="h-10 rounded-lg border border-[#E8DFD1] bg-[#FAF7F2]/60 px-3 text-xs font-semibold text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
+            aria-label="Filter dashboard by year"
+            className="h-9 rounded-lg border border-[#E8DFD1] bg-[#FAF7F2]/60 px-3 text-xs font-semibold text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none sm:h-10"
           >
             <option value="ALL">All Time</option>
             {availableYears.map((y) => (
@@ -821,11 +827,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               </option>
             ))}
           </select>
+        </div>
 
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleExportCaLedgerExcel}
-            className="btn-gold inline-flex h-10 items-center gap-1.5 whitespace-nowrap px-4 text-xs font-bold"
+            className="btn-gold inline-flex h-9 items-center gap-1.5 whitespace-nowrap px-3.5 text-xs font-bold sm:h-10 sm:px-4"
           >
             <FileSpreadsheet className="h-4 w-4" />
             Export CA / Tax Ledger (Excel)
@@ -834,7 +842,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           <button
             type="button"
             onClick={handleExportCsv}
-            className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E8DFD1] bg-white px-3.5 text-xs font-bold text-[#0B132B] hover:bg-[#FAF7F2]"
+            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E8DFD1] bg-white px-3 text-xs font-bold text-[#0B132B] hover:bg-[#FAF7F2] sm:h-10 sm:px-3.5"
           >
             <Download className="h-3.5 w-3.5 text-[#B8860B]" />
             Summary CSV
@@ -844,7 +852,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             type="button"
             onClick={handleExportPdf}
             disabled={exportingPdf}
-            className="btn-navy inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-bold disabled:opacity-60"
+            className="btn-navy inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold disabled:opacity-60 sm:h-10 sm:px-3.5"
           >
             <FileText className="h-3.5 w-3.5 text-[#D4AF37]" />
             {exportingPdf ? 'Exporting...' : 'Export PDF'}
@@ -975,6 +983,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setClosingSlipOpen(true)}
+              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#F59E0B]/60 bg-[#B45309] px-3.5 text-xs font-bold text-white transition-colors hover:bg-[#92400E]"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              Close Today&apos;s Galla
+            </button>
             {canLogCashOutflow && onOpenCashOutflow && (
               <button
                 type="button"
@@ -1013,7 +1029,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   Net Cash in Drawer ({formatDateDisplay(gallaDate)})
                 </div>
                 <p className="mt-0.5 text-[11px] text-[#5C5346]">
-                  (Opening Cash + Cash Sales + Cash Due Recovered + Cash Scheme + Cash Bondhoki Repaid) − (Bondhoki Lent + Shop Expenses + Owner Drawings + Order Refunds)
+                  (Opening Cash + Cash Sales + Order Advances + Cash Due Recovered + Cash Scheme + Cash Bondhoki Repaid) − (Bondhoki Lent + Shop Expenses + Owner Drawings + Order Refunds)
                 </p>
               </div>
               <div
@@ -1027,7 +1043,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             </div>
 
             {/* Inflows Row */}
-            <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <div>
                 <div className="text-[11px] font-semibold text-[#6E6354]">Opening Cash Float</div>
                 <div className="mt-0.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums">
@@ -1038,6 +1054,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 <div className="text-[11px] font-semibold text-emerald-800">+ Cash Sales</div>
                 <div className="mt-0.5 font-mono text-sm font-bold text-emerald-800 tabular-nums">
                   {formatINR(dailyGalla.cashSales)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] font-semibold text-emerald-800">+ Order Advances (Cash)</div>
+                <div className="mt-0.5 font-mono text-sm font-bold text-emerald-800 tabular-nums">
+                  {formatINR(dailyGalla.cashOrderAdvances)}
                 </div>
               </div>
               <div>
@@ -1698,6 +1720,17 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
       </section>
+
+      {/* 1-Click Close Today's Galla Closing Slip Modal */}
+      {closingSlipOpen && (
+        <GallaClosingSlipModal
+          open={closingSlipOpen}
+          gallaDate={gallaDate}
+          settings={settings}
+          dailyGalla={dailyGalla}
+          onClose={() => setClosingSlipOpen(false)}
+        />
+      )}
     </div>
   );
 };

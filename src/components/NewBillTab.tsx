@@ -1,17 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
   Eye,
   FileDown,
+  Hammer,
   History,
+  ImagePlus,
   Layers,
   Lock,
   MessageCircle,
   Plus,
   Printer,
+  QrCode,
   RotateCcw,
   Ruler,
   Save,
@@ -27,6 +31,7 @@ import {
   BillItem,
   Customer,
   Invoice,
+  KarigorEntry,
   MetalCategory,
   OldExchangeMetalType,
   OldExchangeRow,
@@ -47,6 +52,7 @@ import {
   convertStoneToGrams,
   derive24kFrom22k,
   formatINR,
+  getDefaultHsnForMetal,
   getDefaultRateForCategory,
   getInvoiceCashReceivedTotal,
   getMetalDisplayLabel,
@@ -57,15 +63,19 @@ import {
   normalizeSplitPayments,
   numberToIndianWords,
   recalculateItem,
+  requiresBisHuidReminder,
   round2,
   round3,
   sanitizeIndianMobile,
   SINGLE_PAYMENT_MODES,
   summarizePaymentMode,
 } from '../utils/calculations';
+import { compressImageFileToBase64, estimateBase64Kb } from '../utils/imageCompression';
 import { generateCustomerId } from '../utils/storage';
 import { getItemGroupsForCategory } from '../utils/itemMaster';
 import { shareInvoicePdfOnWhatsApp } from './InvoicePrintView';
+import { KarigorJobSlipModal } from './KarigorJobSlipModal';
+import { QrScannerModal } from './QrScannerModal';
 import { SizeChartModal } from './SizeChartModal';
 
 interface NumericInputProps {
@@ -147,13 +157,14 @@ const NumericInput: React.FC<NumericInputProps> = ({
 interface NewBillTabProps {
   draftInvoice: Invoice;
   isEditing: boolean;
+  isCurrentBillSaved: boolean;
   editingOriginalInvoiceNo?: string;
   settings: ShopSettings;
   customers: Customer[];
   stockItems: StockItem[];
   saving: boolean;
   onChangeDraft: (updated: Invoice) => void;
-  onSaveBill: (invoice: Invoice) => Promise<void>;
+  onSaveBill: (invoice: Invoice) => Promise<Invoice | null>;
   onResetDraft: () => void;
   onCancelEdit: () => void;
   onOpenPrintPreview: (invoice: Invoice, size: PrintSize) => void;
@@ -162,6 +173,8 @@ interface NewBillTabProps {
   canLogCashOutflow?: boolean;
   onOpenCashOutflow?: () => void;
   hasUnsavedDraft?: boolean;
+  knownKarigors?: string[];
+  onSaveKarigorEntry?: (entry: KarigorEntry) => Promise<void>;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
@@ -345,6 +358,7 @@ export function createEmptyBillItem(
 export const NewBillTab: React.FC<NewBillTabProps> = ({
   draftInvoice,
   isEditing,
+  isCurrentBillSaved,
   editingOriginalInvoiceNo,
   settings,
   customers,
@@ -360,6 +374,8 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   canLogCashOutflow = false,
   onOpenCashOutflow,
   hasUnsavedDraft = false,
+  knownKarigors = [],
+  onSaveKarigorEntry,
   onNotify,
 }) => {
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -380,6 +396,10 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   const [stockSearch, setStockSearch] = useState('');
   const [stockDropdownOpen, setStockDropdownOpen] = useState(false);
   const [stockFilterType, setStockFilterType] = useState<'ALL' | 'TAGGED' | 'BULK'>('ALL');
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [karigorSlipOpen, setKarigorSlipOpen] = useState(false);
+  const [compressingOrderPhoto, setCompressingOrderPhoto] = useState(false);
+  const orderPhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Quick Bhori / Ana / Rotti to Gram Converter
   const [bhoriOpen, setBhoriOpen] = useState(false);
@@ -663,6 +683,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       if (field === 'metalCategory') {
         const cat = value as MetalCategory;
         updated.metalRate = getDefaultRateForCategory(cat, settings);
+        updated.hsnCode = getDefaultHsnForMetal(cat);
         if (isSilverCategory(cat)) {
           updated.makingChargeUnit = 'per_gm';
           updated.makingChargeValue = 20;
@@ -825,6 +846,65 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       );
     }
   };
+
+  const handleScannedTagCode = (rawScanned: string) => {
+    const cleaned = rawScanned.trim().toUpperCase().replace(/^NSM[:\-\s]+/, '');
+    if (!cleaned) return;
+    const match = stockItems.find(
+      (s) =>
+        s.tagCode.trim().toUpperCase() === cleaned ||
+        (s.huidCode && s.huidCode.trim().toUpperCase() === cleaned)
+    );
+    if (!match) {
+      setStockSearch(cleaned);
+      setStockDropdownOpen(true);
+      onNotify?.(`Tag "${cleaned}" not found in Ready Stock.`, 'error');
+      return;
+    }
+    if (match.status === 'SOLD') {
+      onNotify?.(
+        `Tag ${match.tagCode} is already marked SOLD${match.soldInvoiceNo ? ` (${match.soldInvoiceNo})` : ''}.`,
+        'error'
+      );
+      return;
+    }
+    const alreadyAdded =
+      match.stockType === 'TAGGED' &&
+      draftInvoice.items.some((it) => it.stockId === match.id);
+    if (alreadyAdded) {
+      onNotify?.(`Tag ${match.tagCode} is already on this bill.`, 'info');
+      return;
+    }
+    handlePickReadyStock(match);
+  };
+
+  const handleOrderPhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCompressingOrderPhoto(true);
+    try {
+      const base64 = await compressImageFileToBase64(file, {
+        maxWidth: 420,
+        quality: 0.62,
+        maxBytes: 24000,
+      });
+      onChangeDraft({ ...draftInvoice, designPhotoBase64: base64 });
+      onNotify?.(
+        `Attached compressed ornament reference photo (${estimateBase64Kb(base64)} KB).`,
+        'success'
+      );
+    } catch {
+      onNotify?.('Could not process the selected design photo.', 'error');
+    } finally {
+      setCompressingOrderPhoto(false);
+      if (orderPhotoInputRef.current) orderPhotoInputRef.current.value = '';
+    }
+  };
+
+  const gstMissingHuidCount = useMemo(() => {
+    if (draftInvoice.billMode !== 'TAX_INVOICE') return 0;
+    return draftInvoice.items.filter(requiresBisHuidReminder).length;
+  }, [draftInvoice.billMode, draftInvoice.items]);
 
   const handleUnlinkStockFromRow = (index: number) => {
     const nextItems = draftInvoice.items.map((it, idx) =>
@@ -1058,18 +1138,35 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   };
 
   const handleSave = async () => {
+    if (saving) return;
     if (!validateBeforeAction()) return;
-    const finalized = recomputeDraft({});
+    const finalized = recomputeDraft({
+      invoiceNumber: isCurrentBillSaved && editingOriginalInvoiceNo
+        ? editingOriginalInvoiceNo
+        : draftInvoice.invoiceNumber,
+    });
     onChangeDraft(finalized);
     await onSaveBill(finalized);
   };
 
   const handleSaveAndPrint = async () => {
+    if (saving) return;
     if (!validateBeforeAction()) return;
-    const finalized = recomputeDraft({});
+    const finalized = recomputeDraft({
+      invoiceNumber: isCurrentBillSaved && editingOriginalInvoiceNo
+        ? editingOriginalInvoiceNo
+        : draftInvoice.invoiceNumber,
+    });
+
+    // If this bill is already saved with no unsaved edits, print directly without saving a duplicate row
+    if (isCurrentBillSaved && !hasUnsavedDraft) {
+      onOpenPrintPreview(finalized, settings.defaultPrintSize);
+      return;
+    }
+
     onChangeDraft(finalized);
-    await onSaveBill(finalized);
-    onOpenPrintPreview(finalized, settings.defaultPrintSize);
+    const savedInvoice = await onSaveBill(finalized);
+    onOpenPrintPreview(savedInvoice || finalized, settings.defaultPrintSize);
   };
 
   const handleOpenModalPreview = (size: PrintSize) => {
@@ -1103,37 +1200,28 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Top Counter Header with explicit + Create New Blank Bill */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span
-              className={`inline-flex items-center rounded-lg px-3 py-1 text-xs font-extrabold tracking-wider uppercase ${
-                draftInvoice.billMode === 'TAX_INVOICE'
-                  ? 'bg-[#0B132B] text-[#D4AF37] border border-[#D4AF37]/60'
-                  : isEstimate
-                    ? 'bg-[#FEF9EC] text-[#785106] border border-[#D4AF37]'
-                    : 'bg-[#0B132B] text-[#F5E6C4]'
-              }`}
-            >
-              {draftInvoice.billMode === 'TAX_INVOICE'
-                ? 'TAX INVOICE · GST 3%'
+    <div className="space-y-4 sm:space-y-5">
+      {/* Compact Counter Invoice No & Utility Strip (Mode & title live in ModulePageBanner above) */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`hidden sm:inline-flex items-center rounded-lg px-2.5 py-1 text-[11px] font-extrabold tracking-wider uppercase ${
+              draftInvoice.billMode === 'TAX_INVOICE'
+                ? 'bg-[#0B132B] text-[#D4AF37] border border-[#D4AF37]/60'
                 : isEstimate
-                  ? 'ADVANCE ORDER'
-                  : 'CASH MEMO · NON-GST'}
-            </span>
-            <h1 className="font-display text-2xl font-bold tracking-tight text-[#0B132B]">
-              {draftInvoice.invoiceNumber}
-            </h1>
-          </div>
-          <p className="mt-1 text-xs text-slate-600">
-            {isEstimate
-              ? 'Custom ornament booking · Exchange & advance receipt stays ready for print or WhatsApp.'
-              : draftInvoice.billMode === 'TAX_INVOICE'
-                ? 'GST 3% (CGST 1.5% + SGST 1.5%) Tax Invoice · Ready for print, PDF or WhatsApp.'
-                : 'Non-GST Cash Memo · Ready for print, PDF or WhatsApp.'}
-          </p>
+                  ? 'bg-[#FEF9EC] text-[#785106] border border-[#D4AF37]'
+                  : 'bg-[#0B132B] text-[#F5E6C4]'
+            }`}
+          >
+            {draftInvoice.billMode === 'TAX_INVOICE'
+              ? 'TAX INVOICE · GST 3%'
+              : isEstimate
+                ? 'ADVANCE ORDER'
+                : 'CASH MEMO · NON-GST'}
+          </span>
+          <h2 className="font-display text-lg font-bold tracking-tight text-[#0B132B] sm:text-xl">
+            {draftInvoice.invoiceNumber}
+          </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1141,9 +1229,9 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             <button
               type="button"
               onClick={onOpenCashOutflow}
-              className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-3.5 py-2 text-xs font-bold text-[#785106] sm:text-sm"
+              className="btn-secondary inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs font-bold text-[#785106] sm:min-h-[40px] sm:px-3.5"
             >
-              <Wallet className="h-4 w-4 text-[#B8860B]" />
+              <Wallet className="h-3.5 w-3.5 text-[#B8860B]" />
               + Cash Outflow
             </button>
           )}
@@ -1151,15 +1239,15 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
           <button
             type="button"
             onClick={() => handleOpenSizeChartForRow(0)}
-            className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-3.5 py-2 text-xs font-bold sm:text-sm"
+            className="btn-secondary inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs font-bold sm:min-h-[40px] sm:px-3.5"
           >
-            <Ruler className="h-4 w-4 text-[#B8860B]" />
+            <Ruler className="h-3.5 w-3.5 text-[#B8860B]" />
             Size Chart
           </button>
 
           {hasUnsavedDraft && !isEditing && (
             confirmResetDraft ? (
-              <div className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs">
+              <div className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs">
                 <span className="font-bold text-rose-800">Clear saved draft?</span>
                 <button
                   type="button"
@@ -1180,7 +1268,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
               <button
                 type="button"
                 onClick={handleRequestResetDraft}
-                className="btn-danger-soft inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-3.5 py-2 text-xs font-bold sm:text-sm"
+                className="btn-danger-soft inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs font-bold sm:min-h-[40px] sm:px-3.5"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Clear Draft
@@ -1192,7 +1280,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             <button
               type="button"
               onClick={handleRequestResetDraft}
-              className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold sm:text-sm"
+              className="btn-secondary inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3.5 py-1.5 text-xs font-bold sm:min-h-[40px] sm:px-4"
             >
               + Create New Blank Bill
             </button>
@@ -1267,22 +1355,41 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
         </div>
       )}
 
+      {/* Main 2-Column Desktop Workspace: Left Form (8 cols) + Sticky Right Totals & Action Rail (4 cols) */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 xl:items-start">
+        <div className="min-w-0 space-y-6 xl:col-span-8">
       {/* Top Quick Bar (Clean Document Details + Rates — No Mode Switch Box) */}
       <section className="luxury-card rounded-2xl p-5 sm:p-6">
         <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
           {/* Invoice/Order No, Date & Expected Delivery */}
           <div className="flex flex-wrap items-end gap-3">
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                {isEstimate ? 'Order Number' : 'Invoice Number'}
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-600">
+                  {isEstimate ? 'Order Number' : 'Invoice Number'}
+                </label>
+                {isCurrentBillSaved && (
+                  <span className="text-[10px] font-bold text-emerald-700">Saved · Locked</span>
+                )}
+              </div>
               <input
                 type="text"
+                readOnly={isCurrentBillSaved}
                 value={draftInvoice.invoiceNumber}
-                onChange={(e) =>
-                  onChangeDraft({ ...draftInvoice, invoiceNumber: e.target.value })
+                onChange={(e) => {
+                  if (isCurrentBillSaved) return;
+                  onChangeDraft({ ...draftInvoice, invoiceNumber: e.target.value });
+                }}
+                title={
+                  isCurrentBillSaved
+                    ? 'Invoice number is locked once saved to prevent duplicate rows'
+                    : undefined
                 }
-                className="h-11 w-40 rounded-lg border border-[#E8DFD1] bg-white px-3 font-mono text-sm font-bold text-[#0B132B] focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20 focus:outline-none"
+                className={`h-11 w-44 rounded-lg border px-3 font-mono text-sm font-bold text-[#0B132B] focus:outline-none ${
+                  isCurrentBillSaved
+                    ? 'cursor-not-allowed border-emerald-300 bg-emerald-50/50'
+                    : 'border-[#E8DFD1] bg-white focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20'
+                }`}
               />
             </div>
 
@@ -1726,9 +1833,25 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       <section className="luxury-card overflow-hidden rounded-2xl">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E8DFD1] px-5 py-4">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#0B132B]">
-              Jewellery Items ({draftInvoice.items.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-display text-lg font-bold text-[#0B132B]">
+                Jewellery Items ({draftInvoice.items.length})
+              </h2>
+              {draftInvoice.billMode === 'TAX_INVOICE' && (
+                <span className="inline-flex items-center rounded-md border border-[#D4AF37]/60 bg-[#FEF9EC] px-2 py-0.5 font-mono text-[10px] font-extrabold text-[#785106]">
+                  Auto HSN: 7113 Gold · 7114 Silver
+                </span>
+              )}
+              {draftInvoice.billMode === 'TAX_INVOICE' && gstMissingHuidCount > 0 && (
+                <span
+                  title="Non-blocking BIS Hallmark reminder for 22K / 18K / 14K Gold items on GST Tax Invoices"
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  {gstMissingHuidCount} gold item{gstMissingHuidCount === 1 ? '' : 's'} missing 6-char BIS HUID
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500">
               100 cent = 0.200 gm · 1 carat = 0.200 gm · Net Wt = Gross Wt − Stone Wt
             </p>
@@ -1743,17 +1866,26 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
           </button>
         </div>
 
-        {/* Smart "Search by Tag or Scale Weight" Ready Stock Picker */}
+        {/* Smart "Search by Tag or Scale Weight" Ready Stock Picker + Camera QR Scanner */}
         <div className="border-b border-[#E8DFD1] bg-[#FAF7F2]/80 px-5 py-3.5">
           <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex items-center gap-2">
               <Tag className="h-4 w-4 shrink-0 text-[#B8860B]" />
               <span className="text-xs font-bold text-[#0B132B]">
-                Pick from Ready Stock (Search by Tag, Design, or Exact Scale Weight)
+                Pick from Ready Stock (Scan QR Tag, Design, or Exact Scale Weight)
               </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setQrScannerOpen(true)}
+                className="btn-navy inline-flex h-9 items-center gap-1.5 whitespace-nowrap px-3 text-xs font-bold"
+              >
+                <QrCode className="h-3.5 w-3.5 text-[#D4AF37]" />
+                Scan Tag (Camera)
+              </button>
+
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#E8DEC8] bg-white p-1">
                 {(
                   [
@@ -2019,6 +2151,24 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                           className="h-7 w-full rounded border border-[#D4AF37]/60 bg-white px-2 text-[11px] font-medium text-[#0B132B] placeholder:text-slate-400 focus:border-[#B8860B] focus:outline-none disabled:bg-[#FAF7F2]"
                         />
                       )}
+                      {draftInvoice.billMode === 'TAX_INVOICE' && (
+                        <div className="flex items-center gap-1 text-[10px] font-mono text-[#6E6354]">
+                          <span className="font-bold">HSN:</span>
+                          <input
+                            type="text"
+                            maxLength={8}
+                            value={item.hsnCode || getDefaultHsnForMetal(item.metalCategory)}
+                            onChange={(e) =>
+                              handleItemChange(
+                                idx,
+                                'hsnCode',
+                                e.target.value.replace(/[^0-9]/g, '').slice(0, 8)
+                              )
+                            }
+                            className="h-5 w-14 rounded border border-[#E8DFD1] bg-[#FAF7F2] px-1 font-mono text-[10px] font-bold text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+                      )}
                     </div>
                   </td>
 
@@ -2027,6 +2177,8 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                       const huidLen = (item.huidCode || '').length;
                       const isValidHuid = /^[A-Z0-9]{6}$/.test(item.huidCode || '');
                       const isPartialHuid = huidLen > 0 && huidLen < 6;
+                      const showGstHuidReminder =
+                        draftInvoice.billMode === 'TAX_INVOICE' && requiresBisHuidReminder(item);
                       return (
                         <div className="relative">
                           <input
@@ -2038,7 +2190,9 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                                 ? 'Valid 6-char BIS HUID'
                                 : isPartialHuid
                                   ? `BIS HUID must be 6 alphanumeric chars (${huidLen}/6)`
-                                  : 'Optional 6-character BIS HUID'
+                                  : showGstHuidReminder
+                                    ? 'Reminder: 6-char BIS HUID recommended on GST Tax Invoice for 22K/18K/14K Gold'
+                                    : 'Optional 6-character BIS HUID'
                             }
                             value={item.huidCode}
                             onChange={(e) =>
@@ -2051,16 +2205,20 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                             className={`h-9 w-full rounded-md border px-2 font-mono text-xs font-bold uppercase tracking-wider text-slate-900 placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none ${
                               isValidHuid
                                 ? 'border-emerald-500 bg-emerald-50/50 text-emerald-900 focus:border-emerald-600'
-                                : isPartialHuid
-                                  ? 'border-amber-500 bg-amber-50/70 text-amber-950 focus:border-amber-600'
+                                : isPartialHuid || showGstHuidReminder
+                                  ? 'border-amber-400 bg-amber-50/60 text-amber-950 focus:border-amber-600'
                                   : 'border-slate-300 bg-white focus:border-amber-600'
                             }`}
                           />
-                          {isPartialHuid && (
+                          {isPartialHuid ? (
                             <span className="mt-0.5 block text-center font-mono text-[10px] font-bold text-amber-700">
                               {huidLen}/6
                             </span>
-                          )}
+                          ) : showGstHuidReminder ? (
+                            <span className="mt-0.5 block text-center text-[9px] font-bold text-amber-700">
+                              Add HUID
+                            </span>
+                          ) : null}
                         </div>
                       );
                     })()}
@@ -2326,9 +2484,16 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                   </div>
 
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-[#5C5346]">
-                      BIS HUID (6-char)
-                    </label>
+                    <div className="mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-xs font-semibold text-[#5C5346]">
+                        BIS HUID (6-char)
+                      </label>
+                      {draftInvoice.billMode === 'TAX_INVOICE' && (
+                        <span className="font-mono text-[10px] font-bold text-[#785106]">
+                          HSN {item.hsnCode || getDefaultHsnForMetal(item.metalCategory)}
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="text"
                       maxLength={6}
@@ -2344,11 +2509,17 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                       className={`h-11 w-full rounded-lg border px-2.5 font-mono text-xs font-bold uppercase tracking-wider focus:outline-none ${
                         isValidHuid
                           ? 'border-emerald-500 bg-emerald-50/50 text-emerald-900'
-                          : isPartialHuid
+                          : isPartialHuid ||
+                              (draftInvoice.billMode === 'TAX_INVOICE' && requiresBisHuidReminder(item))
                             ? 'border-amber-500 bg-amber-50/70 text-amber-950'
                             : 'border-[#D6C7B2] bg-white text-[#0B132B]'
                       }`}
                     />
+                    {draftInvoice.billMode === 'TAX_INVOICE' && requiresBisHuidReminder(item) && (
+                      <span className="mt-0.5 block text-[10px] font-semibold text-amber-700">
+                        BIS HUID missing (reminder)
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -2521,10 +2692,134 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
         </div>
       </section>
 
-      {/* Bottom Calculation & Payment Panel */}
-      <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left: Old Gold Exchange + Discount + Payment */}
-        <div className="luxury-card space-y-5 rounded-2xl p-5 sm:p-6 lg:col-span-7">
+      {/* Advance Order Only: Ornament Reference Photo + Size Notes + 1-Tap "Send to Karigor" Job Slip */}
+      {isEstimate && (
+        <section className="luxury-card rounded-2xl border border-[#D4AF37]/60 bg-[#FDFBF7] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0B132B] text-[#D4AF37]">
+                <Hammer className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#0B132B]">
+                  Order Design Photo &amp; Karigor Job Slip
+                </h3>
+                <p className="text-xs text-[#6E6354]">
+                  Attach 1 compressed ornament reference photo &amp; send a price-hidden slip directly to your Karigor
+                </p>
+              </div>
+            </div>
+
+            {onSaveKarigorEntry && (
+              <button
+                type="button"
+                onClick={() => setKarigorSlipOpen(true)}
+                className="btn-navy inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold"
+              >
+                <Hammer className="h-4 w-4 text-[#D4AF37]" />
+                {draftInvoice.karigorName
+                  ? `Karigor Slip (${draftInvoice.karigorName})`
+                  : 'Send to Karigor'}
+              </button>
+            )}
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-center">
+            {/* Reference Photo Uploader */}
+            <div className="flex items-center gap-3 sm:col-span-5">
+              <input
+                ref={orderPhotoInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleOrderPhotoChange}
+                className="hidden"
+              />
+              {draftInvoice.designPhotoBase64 ? (
+                <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border-2 border-[#D4AF37] bg-white">
+                  <img
+                    src={draftInvoice.designPhotoBase64}
+                    alt="Order Design Reference"
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => orderPhotoInputRef.current?.click()}
+                  className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#D4AF37]/70 bg-white text-[#B8860B] hover:bg-[#FEF9EC]"
+                >
+                  <ImagePlus className="h-5 w-5" />
+                  <span className="mt-0.5 text-[9px] font-bold">Photo</span>
+                </button>
+              )}
+
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={compressingOrderPhoto}
+                    onClick={() => orderPhotoInputRef.current?.click()}
+                    className="btn-secondary inline-flex h-8 items-center gap-1 px-2.5 text-xs font-bold disabled:opacity-60"
+                  >
+                    <Camera className="h-3.5 w-3.5 text-[#B8860B]" />
+                    {compressingOrderPhoto
+                      ? 'Compressing...'
+                      : draftInvoice.designPhotoBase64
+                        ? 'Change Photo'
+                        : 'Attach Design Photo'}
+                  </button>
+                  {draftInvoice.designPhotoBase64 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeDraft({ ...draftInvoice, designPhotoBase64: undefined })
+                      }
+                      className="btn-danger-soft inline-flex h-8 items-center px-2 text-[11px] font-bold"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <div className="text-[11px] text-[#6E6354]">
+                  {draftInvoice.designPhotoBase64
+                    ? `Compressed (${estimateBase64Kb(draftInvoice.designPhotoBase64)} KB) · Syncs with Sheet`
+                    : 'Auto-compressed < 24 KB for Google Sheets'}
+                </div>
+              </div>
+            </div>
+
+            {/* Ring / Bangle Size & Workshop Instructions */}
+            <div className="sm:col-span-7">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-[#4A433B]">
+                  Ring / Bangle Size &amp; Design Instructions for Karigor
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleOpenSizeChartForRow(0)}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B8860B] hover:underline"
+                >
+                  <Ruler className="h-3 w-3" />
+                  Open Size Chart
+                </button>
+              </div>
+              <input
+                type="text"
+                placeholder="e.g. Ring Size 14, Bangle 2-4, antique matte finish, screw lock..."
+                value={draftInvoice.orderDesignNote || ''}
+                onChange={(e) =>
+                  onChangeDraft({ ...draftInvoice, orderDesignNote: e.target.value })
+                }
+                className="h-10 w-full rounded-lg border border-[#D6C7B2] bg-white px-3 text-sm text-[#0B132B] placeholder:text-[#9B8E7E] focus:border-[#B8860B] focus:outline-none"
+              />
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Old Gold Exchange + Split Payments Card */}
+      <section className="luxury-card space-y-5 rounded-2xl p-5 sm:p-6">
+        <div className="space-y-5">
           {/* Multi-Row Old Gold & Old Silver Exchange (Available in Orders, Cash Memo & Tax Invoice) */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2974,9 +3269,12 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             )}
           </div>
         </div>
+      </section>
+        </div>
 
-        {/* Right: Transparent Summary Card */}
-        <div className="luxury-card flex flex-col justify-between rounded-2xl p-5 sm:p-6 lg:col-span-5">
+        {/* Right Sticky Rail: Bill Summary + Docked Counter Action Buttons (xl:sticky xl:top-20) */}
+        <aside className="space-y-4 xl:col-span-4 xl:sticky xl:top-20">
+        <div className="luxury-card flex flex-col justify-between rounded-2xl p-5 sm:p-6">
           <div>
             <div className="mb-3 flex items-center justify-between border-b border-[#E8DFD1] pb-2.5">
               <h3 className="font-display text-lg font-bold text-[#0B132B]">Bill Summary</h3>
@@ -3171,113 +3469,145 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
               {numberToIndianWords(draftInvoice.grandTotal)}
             </p>
+            <div className="mt-3 flex items-center justify-between border-t border-white/10 pt-2.5 text-xs">
+              <span className="text-slate-300">
+                Paid:{' '}
+                <strong className="font-mono text-white tabular-nums">
+                  {formatINR(draftInvoice.amountPaid, false)}
+                </strong>
+              </span>
+              <span
+                className={`font-mono font-bold tabular-nums ${
+                  draftInvoice.balanceDue > 0.5 ? 'text-rose-300' : 'text-emerald-300'
+                }`}
+              >
+                {draftInvoice.balanceDue > 0.5
+                  ? `Due: ${formatINR(draftInvoice.balanceDue, false)}`
+                  : 'Paid in Full ✓'}
+              </span>
+            </div>
           </div>
         </div>
-      </section>
 
-      {/* Validation Message */}
-      {validationError && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-medium text-red-800">
-          {validationError}
-        </div>
-      )}
+        {/* Validation Message */}
+        {validationError && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-semibold text-red-800">
+            {validationError}
+          </div>
+        )}
 
-      {/* Action Buttons Bar */}
-      <section className="luxury-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-5">
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* Docked Counter Actions Card */}
+        <div className="luxury-card space-y-2.5 rounded-2xl p-4 sm:p-5">
           <button
             type="button"
             onClick={handleSaveAndPrint}
             disabled={saving}
-            className="btn-gold inline-flex min-h-[44px] items-center gap-2 whitespace-nowrap px-5 py-2.5 text-sm font-bold disabled:opacity-60"
+            className="btn-gold inline-flex min-h-[46px] w-full items-center justify-center gap-2 whitespace-nowrap px-5 py-2.5 text-sm font-bold disabled:opacity-60"
           >
             <Printer className="h-4 w-4" />
-            {saving ? 'Saving...' : 'Save & Print'}
+            {saving
+              ? 'Saving...'
+              : isCurrentBillSaved
+                ? hasUnsavedDraft
+                  ? 'Update & Print'
+                  : 'Print Bill'
+                : 'Save & Print'}
           </button>
 
           <button
             type="button"
             onClick={handleSave}
-            disabled={saving}
-            className="btn-navy inline-flex min-h-[44px] items-center gap-2 whitespace-nowrap px-4 py-2.5 text-sm font-bold disabled:opacity-60"
+            disabled={saving || (isCurrentBillSaved && !hasUnsavedDraft)}
+            className="btn-navy inline-flex min-h-[42px] w-full items-center justify-center gap-2 whitespace-nowrap px-4 py-2 text-sm font-bold disabled:opacity-65"
           >
-            {isEditing ? <Check className="h-4 w-4 text-[#D4AF37]" /> : <Save className="h-4 w-4 text-[#D4AF37]" />}
+            {isCurrentBillSaved ? (
+              <Check className="h-4 w-4 text-emerald-400" />
+            ) : (
+              <Save className="h-4 w-4 text-[#D4AF37]" />
+            )}
             {saving
               ? 'Saving...'
-              : isEditing
-                ? 'Update Invoice'
+              : isCurrentBillSaved
+                ? hasUnsavedDraft
+                  ? 'Update Bill'
+                  : 'Saved ✓'
                 : 'Save Bill'}
           </button>
 
-          {confirmResetDraft ? (
-            <div className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs">
-              <span className="font-bold text-rose-800">Discard unsaved bill?</span>
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleOpenModalPreview('A5')}
+              className="btn-secondary inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs font-bold"
+            >
+              <FileDown className="h-3.5 w-3.5 text-[#B8860B]" />
+              A4 Half Print
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenModalPreview('A4')}
+              className="btn-secondary inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs font-bold"
+            >
+              <Eye className="h-3.5 w-3.5 text-[#B8860B]" />
+              A4 Full Print
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenPaymentLedger(draftInvoice)}
+              className="btn-secondary inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs font-bold"
+            >
+              <History className="h-3.5 w-3.5 text-[#B8860B]" />
+              Pay History
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSharePdfOnWhatsApp}
+              disabled={sharingPdf}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-emerald-700 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800 disabled:opacity-60"
+            >
+              <MessageCircle className="h-3.5 w-3.5" />
+              {sharingPdf ? 'Opening...' : 'WhatsApp'}
+            </button>
+          </div>
+
+          <div className="border-t border-[#F1E9DC] pt-2">
+            {confirmResetDraft ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs">
+                <span className="font-bold text-rose-800">Discard unsaved bill?</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleRequestResetDraft}
+                    className="rounded-lg bg-rose-700 px-2.5 py-1 font-bold text-white hover:bg-rose-800"
+                  >
+                    Yes, Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetDraft(false)}
+                    className="rounded-lg border border-rose-200 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Keep
+                  </button>
+                </div>
+              </div>
+            ) : (
               <button
                 type="button"
                 onClick={handleRequestResetDraft}
-                className="rounded-lg bg-rose-700 px-3 py-1.5 font-bold text-white hover:bg-rose-800"
+                className="btn-secondary inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs font-semibold"
               >
-                Yes, Clear
+                <RotateCcw className="h-3.5 w-3.5 text-[#B8860B]" />
+                New Blank Bill
               </button>
-              <button
-                type="button"
-                onClick={() => setConfirmResetDraft(false)}
-                className="rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Keep
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={handleRequestResetDraft}
-              className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-semibold"
-            >
-              <RotateCcw className="h-4 w-4 text-[#B8860B]" />
-              New Blank Bill
-            </button>
-          )}
+            )}
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => onOpenPaymentLedger(draftInvoice)}
-            className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-bold"
-          >
-            <History className="h-4 w-4 text-[#B8860B]" />
-            Payment History
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenModalPreview('A5')}
-            className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-bold"
-          >
-            <FileDown className="h-4 w-4 text-[#B8860B]" />
-            A4 Half Print
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenModalPreview('A4')}
-            className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-bold"
-          >
-            <Eye className="h-4 w-4 text-[#B8860B]" />
-            A4 Full Print
-          </button>
-
-          <button
-            type="button"
-            onClick={handleSharePdfOnWhatsApp}
-            disabled={sharingPdf}
-            className="inline-flex min-h-[44px] items-center gap-2 whitespace-nowrap rounded-[10px] bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white transition-all hover:-translate-y-0.5 hover:bg-emerald-800 disabled:opacity-60"
-          >
-            <MessageCircle className="h-4 w-4" />
-            {sharingPdf ? 'Opening...' : 'WhatsApp'}
-          </button>
-        </div>
-      </section>
+        </aside>
+      </div>
 
       {/* Sticky Bottom Counter Bar on Mobile (< 768px) */}
       <div className="no-print fixed inset-x-0 bottom-0 z-30 border-t border-[#D4AF37]/60 bg-[#0B132B]/95 px-4 py-2.5 text-white shadow-[0_-10px_28px_rgba(11,19,43,0.35)] backdrop-blur-md md:hidden">
@@ -3309,7 +3639,13 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             className="btn-gold inline-flex min-h-[44px] shrink-0 items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold disabled:opacity-60"
           >
             <Printer className="h-4 w-4" />
-            {saving ? 'Saving...' : 'Save & Print'}
+            {saving
+              ? 'Saving...'
+              : isCurrentBillSaved
+                ? hasUnsavedDraft
+                  ? 'Update & Print'
+                  : 'Print Bill'
+                : 'Save & Print'}
           </button>
         </div>
       </div>
@@ -3321,6 +3657,28 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
           initialItemIndex={sizeChartTargetIdx}
           onInsertSize={handleInsertSizeNote}
           onClose={() => setSizeChartModalOpen(false)}
+        />
+      )}
+
+      {/* Phone Camera QR Tag Scanner Modal */}
+      <QrScannerModal
+        open={qrScannerOpen}
+        onClose={() => setQrScannerOpen(false)}
+        onScanCode={handleScannedTagCode}
+      />
+
+      {/* 1-Tap Send to Karigor Job Slip Modal (Advance Orders) */}
+      {karigorSlipOpen && onSaveKarigorEntry && (
+        <KarigorJobSlipModal
+          order={draftInvoice}
+          settings={settings}
+          knownKarigors={knownKarigors}
+          onSaveKarigorEntry={onSaveKarigorEntry}
+          onLinkKarigorToOrder={(karigorName, karigorJobId) => {
+            onChangeDraft({ ...draftInvoice, karigorName, karigorJobId });
+          }}
+          onClose={() => setKarigorSlipOpen(false)}
+          onNotify={onNotify}
         />
       )}
     </div>

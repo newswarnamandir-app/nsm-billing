@@ -9,6 +9,7 @@ import {
   Edit3,
   FileSpreadsheet,
   FileText,
+  Hammer,
   History,
   Lock,
   MessageCircle,
@@ -48,6 +49,7 @@ interface SavedBillsTabProps {
   onCancelBill: (invoiceNumber: string, reason: string) => void;
   onStartBillMode: (mode: Extract<BillMode, 'CASH_MEMO' | 'ORDER' | 'TAX_INVOICE'>) => void;
   onOpenPaymentLedger: (invoice: Invoice) => void;
+  onOpenKarigorSlip?: (order: Invoice) => void;
 }
 
 const CANCEL_REASON_PRESETS = [
@@ -70,6 +72,7 @@ export const SavedBillsTab: React.FC<SavedBillsTabProps> = ({
   onCancelBill,
   onStartBillMode,
   onOpenPaymentLedger,
+  onOpenKarigorSlip,
 }) => {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<BillFilter>(initialFilter);
@@ -548,14 +551,26 @@ export const SavedBillsTab: React.FC<SavedBillsTabProps> = ({
 
                     <div className="space-y-2 pt-0.5">
                       {!isCancelled && isOrder && !isConverted && (
-                        <button
-                          type="button"
-                          onClick={() => setConvertModalOrder(bill)}
-                          className="btn-gold inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 px-3.5 text-xs font-bold"
-                        >
-                          <ArrowRightCircle className="h-4 w-4" />
-                          Convert to Bill
-                        </button>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <button
+                            type="button"
+                            onClick={() => setConvertModalOrder(bill)}
+                            className="btn-gold inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 px-3.5 text-xs font-bold"
+                          >
+                            <ArrowRightCircle className="h-4 w-4" />
+                            Convert to Bill
+                          </button>
+                          {onOpenKarigorSlip && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenKarigorSlip(bill)}
+                              className="btn-navy inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 px-3.5 text-xs font-bold"
+                            >
+                              <Hammer className="h-4 w-4 text-[#D4AF37]" />
+                              {bill.karigorName ? `Karigor: ${bill.karigorName}` : 'Send to Karigor'}
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       {!isCancelled && isOrder && isConverted && (
@@ -740,14 +755,26 @@ export const SavedBillsTab: React.FC<SavedBillsTabProps> = ({
                         <td className="py-3.5 pl-3 pr-5">
                           <div className="flex flex-wrap items-center justify-end gap-2">
                             {!isCancelled && isOrder && !isConverted && (
-                              <button
-                                type="button"
-                                onClick={() => setConvertModalOrder(bill)}
-                                className="btn-gold inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold"
-                              >
-                                <ArrowRightCircle className="h-3.5 w-3.5" />
-                                Convert to Bill
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setConvertModalOrder(bill)}
+                                  className="btn-gold inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold"
+                                >
+                                  <ArrowRightCircle className="h-3.5 w-3.5" />
+                                  Convert to Bill
+                                </button>
+                                {onOpenKarigorSlip && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenKarigorSlip(bill)}
+                                    className="btn-navy inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold"
+                                  >
+                                    <Hammer className="h-3.5 w-3.5 text-[#D4AF37]" />
+                                    {bill.karigorName ? bill.karigorName : 'Send to Karigor'}
+                                  </button>
+                                )}
+                              </>
                             )}
 
                             {!isCancelled && isOrder && isConverted && (

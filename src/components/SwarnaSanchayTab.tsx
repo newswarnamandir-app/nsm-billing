@@ -44,6 +44,7 @@ interface SwarnaSanchayTabProps {
   settings: ShopSettings;
   isAdmin: boolean;
   openEnrollTrigger?: number;
+  onConsumeEnrollTrigger?: () => void;
   initialStatusFilter?: 'ALL' | 'ACTIVE' | 'MATURED' | 'REDEEMED' | 'CLOSED_EARLY';
   onSaveScheme: (scheme: SwarnaSanchayScheme) => Promise<void>;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
@@ -94,6 +95,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   settings,
   isAdmin,
   openEnrollTrigger,
+  onConsumeEnrollTrigger,
   initialStatusFilter,
   onSaveScheme,
   onNotify,
@@ -149,6 +151,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   useEffect(() => {
     if (openEnrollTrigger && openEnrollTrigger > 0) {
       openEnrollModal();
+      onConsumeEnrollTrigger?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openEnrollTrigger]);

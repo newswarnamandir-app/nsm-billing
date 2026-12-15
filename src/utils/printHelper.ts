@@ -12,11 +12,176 @@ export interface PrintElementOptions {
 
 const PRINT_STAGE_ID = 'app-print-stage';
 const PRINT_PAGE_STYLE_ID = 'app-dynamic-print-page-style';
+export const IFRAME_PRINT_TOAST_MESSAGE =
+  'If preview blocks printing, test on live Netlify URL or allow popups';
+
+export function isInEmbeddedIframe(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 /**
- * Prints any printable DOM node cleanly in-place (no window.open popups) so it
- * works identically on mobile Safari, Android Chrome, desktop, and iframes.
- * Strips all UI controls, nav bars, and background fills via @media print rules.
+ * Opens a clean about:blank print popup containing the cloned printable node
+ * plus all active document stylesheets and print rules, then triggers popup.print().
+ * Used automatically as a fallback when running inside a sandboxed iframe
+ * (window.self !== window.top) or if window.print() is blocked.
+ */
+export function openPrintPopupFallback(
+  sourceEl: HTMLElement | null,
+  options: PrintElementOptions = {}
+): boolean {
+  if (!sourceEl || typeof window === 'undefined' || typeof document === 'undefined') {
+    return false;
+  }
+
+  const {
+    title = document.title || 'Print Document',
+    pageSize = 'A4',
+    marginMm = 6,
+    extraCss = '',
+    onNotify,
+  } = options;
+
+  let popup: Window | null = null;
+  try {
+    popup = window.open('', '_blank');
+  } catch {
+    popup = null;
+  }
+
+  onNotify?.(IFRAME_PRINT_TOAST_MESSAGE, 'info');
+
+  if (!popup) {
+    return false;
+  }
+
+  try {
+    const popupDoc = popup.document;
+    popupDoc.open();
+    popupDoc.write(
+      `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>${escapeHtmlText(
+        title
+      )}</title></head><body style="margin:0;padding:0;background:#ffffff;color:#0B132B;"></body></html>`
+    );
+    popupDoc.close();
+
+    // Clone all active stylesheets & Google Fonts links from the host document
+    const hostHeadNodes = document.querySelectorAll('link[rel="stylesheet"], style');
+    hostHeadNodes.forEach((node) => {
+      try {
+        popupDoc.head.appendChild(popupDoc.importNode(node, true));
+      } catch {
+        // Ignore cross-origin or non-cloneable nodes
+      }
+    });
+
+    // Inject crisp popup print layout rules
+    const printStyle = popupDoc.createElement('style');
+    printStyle.textContent = `
+      @page {
+        size: ${pageSize} portrait;
+        margin: ${marginMm}mm;
+      }
+      html, body {
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+        color: #0B132B !important;
+        width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
+      }
+      .print-only-root,
+      .print-only-root.hidden {
+        display: block !important;
+        visibility: visible !important;
+        position: static !important;
+        width: 100% !important;
+      }
+      #invoice-print-area,
+      #${PRINT_STAGE_ID} {
+        display: block !important;
+        margin: 0 auto !important;
+        background: #ffffff !important;
+      }
+      @media print {
+        .no-print {
+          display: none !important;
+        }
+      }
+      ${extraCss}
+    `;
+    popupDoc.head.appendChild(printStyle);
+
+    // Clone the printable DOM node safely via importNode
+    const importedNode = popupDoc.importNode(sourceEl, true) as HTMLElement;
+    importedNode.classList.remove('hidden');
+    importedNode.style.display = 'block';
+    importedNode.style.visibility = 'visible';
+    importedNode.style.margin = '0 auto';
+    popupDoc.body.appendChild(importedNode);
+
+    const triggerPopupPrint = () => {
+      try {
+        popup?.focus();
+        popup?.print();
+      } catch {
+        // Popup may have been closed by user
+      }
+    };
+
+    popup.addEventListener(
+      'afterprint',
+      () => {
+        try {
+          popup?.close();
+        } catch {
+          // ignore
+        }
+      },
+      { once: true }
+    );
+
+    // Wait briefly for stylesheets/fonts/images in popup to paint before invoking print
+    const fontsReady = popupDoc.fonts?.ready;
+    if (fontsReady) {
+      Promise.race([
+        fontsReady,
+        new Promise((resolve) => window.setTimeout(resolve, 450)),
+      ]).finally(() => {
+        window.setTimeout(triggerPopupPrint, 120);
+      });
+    } else {
+      window.setTimeout(triggerPopupPrint, 250);
+    }
+
+    return true;
+  } catch {
+    try {
+      popup.close();
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+}
+
+/**
+ * Prints any printable DOM node cleanly in-place via synchronous window.print().
+ * Automatically falls back to a clean about:blank print popup window when running
+ * inside a sandboxed iframe (window.self !== window.top) or if window.print() is blocked.
  */
 export function printElementInPlace(
   sourceEl: HTMLElement | null,
@@ -29,6 +194,7 @@ export function printElementInPlace(
     pageSize = 'A4',
     marginMm = 8,
     extraCss = '',
+    onNotify,
   } = options;
 
   // Clean up any previous leftover stage
@@ -92,20 +258,39 @@ export function printElementInPlace(
 
   window.addEventListener('afterprint', cleanup);
 
-  const fontsReady =
-    document.fonts && typeof document.fonts.ready?.then === 'function'
-      ? document.fonts.ready
-      : Promise.resolve();
+  let nativeBeforePrintFired = false;
+  const onBeforePrint = () => {
+    nativeBeforePrintFired = true;
+  };
+  window.addEventListener('beforeprint', onBeforePrint, { once: true });
 
-  fontsReady
-    .catch(() => undefined)
-    .finally(() => {
-      setTimeout(() => {
-        window.print();
-        // Fallback cleanup if afterprint does not fire in embedded/mobile preview
-        setTimeout(cleanup, 3000);
-      }, 140);
+  const inIframe = isInEmbeddedIframe();
+  let printBlocked = false;
+
+  // Primary action: synchronous native window.print() inside the click gesture
+  try {
+    window.print();
+  } catch {
+    printBlocked = true;
+  } finally {
+    window.removeEventListener('beforeprint', onBeforePrint);
+  }
+
+  // Automatic iframe-sandbox fallback: open clean about:blank print popup with cloned #app-print-stage
+  if (printBlocked || (inIframe && !nativeBeforePrintFired)) {
+    openPrintPopupFallback(stage, {
+      title,
+      pageSize,
+      marginMm,
+      extraCss,
+      onNotify,
     });
+    cleanup();
+    return;
+  }
+
+  // Fallback cleanup if afterprint does not fire in embedded/mobile preview
+  window.setTimeout(cleanup, 4000);
 }
 
 export interface MultiPagePdfOptions {
