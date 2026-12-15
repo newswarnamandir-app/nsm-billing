@@ -60,6 +60,7 @@ export interface SessionUser {
 }
 
 export type AppTab =
+  | 'home'
   | 'new-bill'
   | 'saved-bills'
   | 'bakir-khata'
@@ -103,6 +104,17 @@ export interface BillItem {
   bookedWeightGm?: number;
 }
 
+export type OldExchangeMetalType = 'Old Gold' | 'Old Silver';
+
+export interface OldExchangeRow {
+  id: string;
+  metalType: OldExchangeMetalType;
+  grossWeight: number;
+  purityPercent: number;
+  ratePerGm: number;
+  exchangeValue: number;
+}
+
 export interface OldMetalExchange {
   grossWeight: number;
   purityPercent: number;
@@ -138,6 +150,7 @@ export interface Invoice {
   rateLocked?: boolean;
   isRateLocked?: boolean;
   rateLockOverride?: boolean;
+  rateLockManualOverride?: 'LOCKED' | 'UNLOCKED';
   rateLockedBy?: string;
   advancePctAtBooking?: number;
   rateLockedDate?: string;
@@ -155,6 +168,7 @@ export interface Invoice {
   customerAnniversary?: string;
   items: BillItem[];
   oldExchange: OldMetalExchange;
+  oldExchangeItems?: OldExchangeRow[];
   discount: number;
   paymentMode: PaymentMode;
   amountPaid: number;
@@ -176,8 +190,8 @@ export interface Invoice {
   roundOff?: number;
   grandTotal: number;
   balanceDue: number;
-  // Audit trail cancellation fields
-  status?: 'ACTIVE' | 'CANCELLED';
+  // Audit trail cancellation & order conversion fields
+  status?: 'ACTIVE' | 'CANCELLED' | 'CONVERTED';
   cancelledAt?: string;
   cancelledBy?: string;
   cancelReason?: string;
@@ -319,6 +333,7 @@ export interface ShopSettings {
   defaultPrintSize: PrintSize;
   defaultBillMode: BillMode;
   invoiceTerms: string;
+  invoiceTermsBn?: string;
   schemeTerms: string;
   reminderLanguage?: 'en' | 'bn';
   enableBondhoki: boolean;

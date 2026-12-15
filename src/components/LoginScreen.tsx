@@ -82,6 +82,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
         {/* Royal Heritage Showroom Masthead */}
         <div className="border-b border-[#E8DFD1] bg-[#0B132B] px-7 py-8 text-center text-white">
+          <div
+            className="mb-3 text-xs font-semibold tracking-[0.14em] text-[#D4AF37]"
+            style={{ fontFamily: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif" }}
+          >
+            লক্ষ্মী ঝাঁপি | Lokkhi Jhapi
+          </div>
+
           <div className="mx-auto mb-4 flex h-[68px] w-[68px] items-center justify-center overflow-hidden rounded-full border border-[#D4AF37]/70 bg-[#121D3D] shadow-inner">
             {settings.shopLogoBase64 ? (
               <img

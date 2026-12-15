@@ -17,6 +17,7 @@ import {
   formatINR,
   formatRs,
   getDaysUntilMonthDay,
+  maskAadhaar,
   sanitizeIndianMobile,
 } from '../utils/calculations';
 import {
@@ -155,7 +156,7 @@ export const CustomersTab: React.FC<CustomersTabProps> = ({
           c.name,
           c.mobile || '-',
           c.address || '-',
-          [c.pan ? `PAN:${c.pan}` : '', c.aadhaar ? `UID:${c.aadhaar}` : ''].filter(Boolean).join(' ') || '-',
+          [c.pan ? `PAN:${c.pan}` : '', c.aadhaar ? `UID:${maskAadhaar(c.aadhaar)}` : ''].filter(Boolean).join(' ') || '-',
           c.totalBills,
           formatRs(c.totalSpent),
           formatRs(c.totalDue),
@@ -300,7 +301,7 @@ export const CustomersTab: React.FC<CustomersTabProps> = ({
                         {c.pan || c.aadhaar ? (
                           <div className="space-y-0.5">
                             {c.pan && <div>PAN: {c.pan}</div>}
-                            {c.aadhaar && <div>UID: {c.aadhaar}</div>}
+                            {c.aadhaar && <div>UID: {maskAadhaar(c.aadhaar)}</div>}
                           </div>
                         ) : (
                           <span className="text-[#9B8E7E]">—</span>

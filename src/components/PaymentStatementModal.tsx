@@ -1,6 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import type { jsPDF } from 'jspdf';
 import { Download, MessageCircle, Printer, X } from 'lucide-react';
 import { Invoice, PaymentHistoryEntry, PrintSize, ShopSettings } from '../types';
 import {
@@ -8,10 +7,12 @@ import {
   buildPaymentStatementWhatsAppUrl,
   formatDateDisplay,
   formatRs,
+  getTodayIST,
   normalizePaymentHistory,
   round2,
   sumPaymentHistory,
 } from '../utils/calculations';
+import { buildMultiPagePdfFromElement, printElementInPlace } from '../utils/printHelper';
 
 interface PaymentStatementModalProps {
   invoice: Invoice | null;
@@ -24,8 +25,8 @@ interface PaymentStatementModalProps {
 const PURE_HEX_STATEMENT_CSS = `
   * {
     box-sizing: border-box;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+    -webkit-print-color-adjust: economy;
+    print-color-adjust: economy;
   }
   html, body {
     margin: 0;
@@ -37,6 +38,18 @@ const PURE_HEX_STATEMENT_CSS = `
   table {
     border-collapse: collapse;
     width: 100%;
+    table-layout: fixed;
+  }
+  th, td {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 `;
 
@@ -83,48 +96,14 @@ export const PaymentStatementModal: React.FC<PaymentStatementModalProps> = ({
     const el = statementRef.current;
     if (!el) throw new Error('Statement layout not ready.');
 
-    const canvas = await html2canvas(el, {
-      scale: 2,
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false,
-      onclone: (clonedDoc) => {
-        clonedDoc.querySelectorAll('style, link[rel="stylesheet"]').forEach((n) => n.remove());
-        const styleEl = clonedDoc.createElement('style');
-        styleEl.textContent = PURE_HEX_STATEMENT_CSS;
-        clonedDoc.head.appendChild(styleEl);
-
-        const target = clonedDoc.getElementById('payment-statement-print-area');
-        if (target) {
-          clonedDoc.body.style.backgroundColor = '#ffffff';
-          clonedDoc.body.style.color = '#111827';
-          target.style.boxShadow = 'none';
-        }
-      },
-    });
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.98);
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
+    return buildMultiPagePdfFromElement(el, {
       format: size === 'A5' ? 'a5' : 'a4',
+      scale: 2,
+      marginMm: 6,
+      extraCss: PURE_HEX_STATEMENT_CSS,
+      targetElementId: 'payment-statement-print-area',
+      stripBackgrounds: true,
     });
-
-    const pageW = pdf.internal.pageSize.getWidth();
-    const pageH = pdf.internal.pageSize.getHeight();
-    const margin = 2;
-    const maxW = pageW - margin * 2;
-    const maxH = pageH - margin * 2;
-
-    let drawW = maxW;
-    let drawH = (canvas.height * drawW) / canvas.width;
-    if (drawH > maxH) {
-      drawH = maxH;
-      drawW = (canvas.width * drawH) / canvas.height;
-    }
-    pdf.addImage(imgData, 'JPEG', (pageW - drawW) / 2, margin, drawW, drawH);
-    return pdf;
   };
 
   const handleDownloadPdf = async () => {
@@ -199,42 +178,12 @@ export const PaymentStatementModal: React.FC<PaymentStatementModalProps> = ({
   const handlePrint = () => {
     const el = statementRef.current;
     if (!el) return;
-    const win = window.open('', '_blank', 'width=900,height=1000');
-    if (!win) {
-      window.print();
-      return;
-    }
-    const pageRule =
-      size === 'A5'
-        ? '@page { size: A5 portrait; margin: 6mm; }'
-        : '@page { size: A4 portrait; margin: 10mm; }';
-    win.document.open();
-    win.document.write(`<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>Payment Statement - ${activeInvoice.invoiceNumber}</title>
-    <style>
-      ${pageRule}
-      ${PURE_HEX_STATEMENT_CSS}
-      #payment-statement-print-area {
-        width: 100% !important;
-        max-width: 100% !important;
-        padding: ${isA5 ? '4mm' : '6mm'} !important;
-        border: 1px solid #d1d5db !important;
-      }
-    </style>
-  </head>
-  <body>
-    ${el.outerHTML}
-    <script>
-      window.onload = function() {
-        setTimeout(function() { window.focus(); window.print(); }, 250);
-      };
-    </script>
-  </body>
-</html>`);
-    win.document.close();
+    printElementInPlace(el, {
+      title: `Payment_Statement_${activeInvoice.invoiceNumber}`,
+      pageSize: size === 'A5' ? 'A5' : 'A4',
+      marginMm: size === 'A5' ? 6 : 8,
+      extraCss: PURE_HEX_STATEMENT_CSS,
+    });
   };
 
   return (
@@ -426,7 +375,7 @@ export const PaymentStatementModal: React.FC<PaymentStatementModalProps> = ({
                   PAYMENT STATEMENT
                 </div>
                 <div style={{ fontSize: isA5 ? '8.5px' : '10px', color: '#4b5563', marginTop: '5px' }}>
-                  Generated: {formatDateDisplay(new Date().toISOString().slice(0, 10))}
+                  Generated: {formatDateDisplay(getTodayIST())}
                 </div>
               </div>
             </div>

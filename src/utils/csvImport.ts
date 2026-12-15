@@ -5,7 +5,7 @@ import {
   StockItem,
   StockType,
 } from '../types';
-import { round2, round3, sanitizeIndianMobile } from './calculations';
+import { getTodayIST, round2, round3, sanitizeIndianMobile } from './calculations';
 import { generateCustomerId } from './storage';
 
 /**
@@ -451,7 +451,7 @@ export function parseCustomersCsv(
   const seenKeys = new Set<string>();
   let newCount = 0;
   let updateCount = 0;
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIST();
 
   for (let i = 1; i < rows.length; i += 1) {
     const r = rows[i];

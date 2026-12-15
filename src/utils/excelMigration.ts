@@ -14,9 +14,12 @@ import {
   calculateInvoiceTotals,
   calculateOldExchange,
   convertStoneToGrams,
+  formatDateIST,
   generateNextOpeningKhataNo,
   generateNextOrderNumber,
   getDefaultRateForCategory,
+  getTodayIST,
+  maskAadhaar,
   recalculateItem,
   round2,
   round3,
@@ -67,7 +70,7 @@ function normalizeDateCell(raw: unknown, fallbackIso: string): string {
 
   const dt = new Date(s);
   if (!Number.isNaN(dt.getTime())) {
-    return dt.toISOString().slice(0, 10);
+    return formatDateIST(dt);
   }
   return fallbackIso;
 }
@@ -323,7 +326,7 @@ export async function parseMigrationWorkbookFile(
   const sheetsDetected: string[] = [];
   const warnings: string[] = [];
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIST();
   const nowIso = new Date().toISOString();
 
   // Keep running bills pool so generated PK- / ORD- numbers stay strictly sequential
@@ -433,7 +436,7 @@ export async function parseMigrationWorkbookFile(
           mobile: mobile || mobileRaw,
           address: String(getField(rowObj, 'address', 'city', 'location')).trim(),
           pan: String(getField(rowObj, 'pan', 'pannumber')).trim().toUpperCase(),
-          aadhaar: String(getField(rowObj, 'aadhaar', 'aadhar', 'aadhaarnumber')).trim(),
+          aadhaar: maskAadhaar(String(getField(rowObj, 'aadhaar', 'aadhar', 'aadhaarnumber')).trim()),
           dob: normalizeDateCell(getField(rowObj, 'dob', 'dateofbirth', 'birthday'), ''),
           anniversary: normalizeDateCell(getField(rowObj, 'anniversary', 'anniversarydate'), ''),
           totalBills: 0,

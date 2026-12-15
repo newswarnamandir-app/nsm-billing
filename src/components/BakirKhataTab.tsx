@@ -1,6 +1,4 @@
 import React, { useMemo, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
 import {
   BookOpen,
   CheckCircle2,
@@ -27,11 +25,15 @@ import {
   generateNextOpeningKhataNo,
   getBillModeLabel,
   getOpeningDueDescription,
+  getTodayIST,
+  isAdvanceOrderInvoice,
+  isConvertedOrderInvoice,
   isOpeningDueInvoice,
   round2,
   sanitizeIndianMobile,
 } from '../utils/calculations';
 import { exportRowsToCsvWithBom, exportSummaryReportPdf } from '../utils/exportUtils';
+import { buildMultiPagePdfFromElement, printElementInPlace } from '../utils/printHelper';
 
 interface BakirKhataTabProps {
   bills: Invoice[];
@@ -66,9 +68,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
   const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
   const [amountInput, setAmountInput] = useState<string>('');
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('Cash');
-  const [paymentDate, setPaymentDate] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10)
-  );
+  const [paymentDate, setPaymentDate] = useState<string>(() => getTodayIST());
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -85,7 +85,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
   const [pkCustomerId, setPkCustomerId] = useState('');
   const [pkAutoFilled, setPkAutoFilled] = useState(false);
   const [pkShowSuggestions, setPkShowSuggestions] = useState(false);
-  const [pkDate, setPkDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [pkDate, setPkDate] = useState(() => getTodayIST());
   const [pkDescription, setPkDescription] = useState('');
   const [pkTotalValue, setPkTotalValue] = useState('');
   const [pkAlreadyPaid, setPkAlreadyPaid] = useState('0');
@@ -104,7 +104,13 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
 
   const dueBills = useMemo(() => {
     return bills
-      .filter((b) => b.status !== 'CANCELLED' && (Number(b.balanceDue ?? b.dueAmount) || 0) > 0.01)
+      .filter(
+        (b) =>
+          b.status !== 'CANCELLED' &&
+          !isConvertedOrderInvoice(b) &&
+          !isAdvanceOrderInvoice(b) &&
+          (Number(b.balanceDue ?? b.dueAmount) || 0) > 0.01
+      )
       .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   }, [bills]);
 
@@ -148,7 +154,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
     setPkCustomerId('');
     setPkAutoFilled(false);
     setPkShowSuggestions(false);
-    setPkDate(new Date().toISOString().slice(0, 10));
+    setPkDate(getTodayIST());
     setPkDescription('');
     setPkTotalValue('');
     setPkAlreadyPaid('0');
@@ -218,7 +224,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
     const openingInvoice: Invoice = {
       id: `pk-${Date.now()}`,
       invoiceNumber: khataRefNo,
-      date: pkDate || new Date().toISOString().slice(0, 10),
+      date: pkDate || getTodayIST(),
       billMode: 'OPENING_DUE',
       billType: 'OPENING_DUE',
       itemsSummary: cleanDesc,
@@ -262,7 +268,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
           ? [
               {
                 id: `pay-init-${khataRefNo}-1`,
-                date: pkDate || new Date().toISOString().slice(0, 10),
+                date: pkDate || getTodayIST(),
                 amount: pkComputedPaid,
                 mode: 'Cash',
                 note: 'Purono Khata Already Paid (Opening Entry)',
@@ -320,7 +326,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
     setSelectedInvoice(bill);
     setAmountInput(String(due));
     setPaymentMode('Cash');
-    setPaymentDate(new Date().toISOString().slice(0, 10));
+    setPaymentDate(getTodayIST());
     setNote('');
     setFormError(null);
     setReceiptData(null);
@@ -373,49 +379,21 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
 
   const handlePrintReceipt = () => {
     if (!receiptRef.current || !receiptData) return;
-    const win = window.open('', '_blank', 'width=700,height=800');
-    if (!win) {
-      window.print();
-      return;
-    }
-    win.document.open();
-    win.document.write(`<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>Receipt - ${receiptData.invoice.invoiceNumber}</title>
-    <style>
-      @page { size: A5 portrait; margin: 8mm; }
-      body { margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; background: #ffffff; color: #111827; }
-    </style>
-  </head>
-  <body>
-    ${receiptRef.current.outerHTML}
-    <script>
-      window.onload = function() {
-        setTimeout(function() { window.focus(); window.print(); }, 200);
-      };
-    </script>
-  </body>
-</html>`);
-    win.document.close();
+    printElementInPlace(receiptRef.current, {
+      title: `Receipt_${receiptData.invoice.invoiceNumber}`,
+      pageSize: 'A5',
+      marginMm: 8,
+    });
   };
 
   const handleDownloadReceiptPdf = async () => {
     if (!receiptRef.current || !receiptData) return;
-    const canvas = await html2canvas(receiptRef.current, {
+    const pdf = await buildMultiPagePdfFromElement(receiptRef.current, {
+      format: 'a5',
       scale: 2,
-      backgroundColor: '#ffffff',
-      logging: false,
-      onclone: (clonedDoc) => {
-        clonedDoc.querySelectorAll('style, link[rel="stylesheet"]').forEach((n) => n.remove());
-      },
+      marginMm: 8,
+      stripBackgrounds: true,
     });
-    const imgData = canvas.toDataURL('image/jpeg', 0.98);
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a5' });
-    const w = pdf.internal.pageSize.getWidth() - 16;
-    const h = (canvas.height * w) / canvas.width;
-    pdf.addImage(imgData, 'JPEG', 8, 8, w, h);
     pdf.save(`Receipt_${receiptData.invoice.invoiceNumber}_${receiptData.paymentDate}.pdf`);
   };
 
@@ -622,140 +600,275 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] border-collapse text-left">
-              <thead>
-                <tr className="border-b border-[#D4AF37]/40 bg-[#0B132B] text-xs font-bold text-[#F5E6C4]">
-                  <th className="py-3.5 pl-5 pr-3">Date &amp; Invoice</th>
-                  <th className="px-3 py-3.5">Customer &amp; ID</th>
-                  <th className="px-3 py-3.5">Mobile</th>
-                  <th className="px-3 py-3.5">Bill Type</th>
-                  <th className="px-3 py-3.5 text-right">Grand Total (₹)</th>
-                  <th className="px-3 py-3.5 text-right">Paid / Adv (₹)</th>
-                  <th className="px-3 py-3.5 text-right">Balance Due (₹)</th>
-                  <th className="py-3.5 pl-3 pr-5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E8DFD1] text-sm">
-                {filteredDueBills.map((bill) => {
-                  const isPurono = isOpeningDueInvoice(bill);
-                  const khataDesc = isPurono ? getOpeningDueDescription(bill) : '';
-                  return (
-                    <tr
-                      key={bill.invoiceNumber}
-                      className={`transition-colors ${
-                        isPurono ? 'bg-[#FEF9EC]/45 hover:bg-[#FEF9EC]/80' : 'hover:bg-[#FEF9EC]/60'
-                      }`}
-                    >
-                      <td className="py-3.5 pl-5 pr-3 align-top">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-sm font-bold text-[#0B132B]">
+          <>
+            {/* Mobile Counter Cards (< 768px — Zero Horizontal Scroll) */}
+            <div className="divide-y divide-[#E8DEC8] md:hidden">
+              {filteredDueBills.map((bill) => {
+                const isPurono = isOpeningDueInvoice(bill);
+                const khataDesc = isPurono ? getOpeningDueDescription(bill) : '';
+                return (
+                  <article
+                    key={bill.invoiceNumber}
+                    className={`space-y-3.5 p-4 ${isPurono ? 'bg-[#FEF9EC]/45' : 'bg-white'}`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm font-extrabold text-[#0B132B]">
                             {bill.invoiceNumber}
                           </span>
-                          {isPurono && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#D4AF37] bg-[#FEF9EC] px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[#785106]">
-                              <BookOpen className="h-2.5 w-2.5" />
+                          {isPurono ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[#D4AF37] bg-[#FEF9EC] px-2 py-0.5 text-[11px] font-bold text-[#785106]">
+                              <BookOpen className="h-3 w-3" />
                               Purono Khata
+                            </span>
+                          ) : bill.billMode === 'TAX_INVOICE' ? (
+                            <span className="inline-flex items-center rounded-md border border-[#0B132B]/20 bg-[#0B132B] px-2 py-0.5 text-[11px] font-bold text-[#F5E6C4]">
+                              Tax Invoice
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-md border border-[#D6C7B2] bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-bold text-[#0B132B]">
+                              Cash Memo
                             </span>
                           )}
                         </div>
-                        <div className="mt-0.5 font-mono text-xs text-[#6E6354] tabular-nums">
+                        <div className="mt-1 font-mono text-xs text-[#6E6354] tabular-nums">
                           {formatDateDisplay(bill.date)}
-                          {bill.billMode === 'ESTIMATE' && bill.expectedDeliveryDate
-                            ? ` · Del: ${formatDateDisplay(bill.expectedDeliveryDate)}`
-                            : ''}
                         </div>
-                      </td>
-                      <td className="px-3 py-3.5 align-top">
-                        <div className="font-semibold text-[#0B132B]">
-                          {bill.customerName || 'Walk-in Customer'}
-                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-sm font-bold text-[#0B132B]">
+                        {bill.customerName || 'Walk-in Customer'}
                         {bill.customerId && (
-                          <div className="font-mono text-xs font-bold text-[#B8860B]">
+                          <span className="ml-1.5 font-mono text-xs font-bold text-[#B8860B]">
                             {bill.customerId}
-                          </div>
+                          </span>
                         )}
-                        {khataDesc && (
-                          <div className="mt-1.5 max-w-xs rounded-md border border-[#E5D3B3] bg-white px-2.5 py-1.5 text-xs leading-snug text-[#4A433B]">
-                            {khataDesc}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3 py-3.5 align-top font-mono text-xs font-semibold text-[#4A433B] tabular-nums">
-                        {bill.customerMobile || '—'}
-                      </td>
-                      <td className="px-3 py-3.5 align-top text-xs font-medium text-[#4A433B]">
-                        {isPurono ? (
-                          <span className="font-bold text-[#785106]">Purono Khata</span>
-                        ) : (
-                          getBillModeLabel(bill.billMode)
-                        )}
-                      </td>
-                      <td className="px-3 py-3.5 align-top text-right font-mono font-semibold text-[#0B132B] tabular-nums">
-                        {formatINR(bill.grandTotal)}
-                      </td>
-                      <td className="px-3 py-3.5 align-top text-right font-mono font-medium text-emerald-800 tabular-nums">
-                        {formatINR(bill.amountPaid)}
-                      </td>
-                      <td className="px-3 py-3.5 align-top text-right font-mono text-base font-extrabold text-red-700 tabular-nums">
-                        {formatINR(bill.balanceDue)}
-                      </td>
-                      <td className="py-3.5 pl-3 pr-5 align-top">
-                        <div className="flex items-center justify-end gap-2">
-                          <a
-                            href={buildDueReminderWhatsAppUrl({
-                              invoice: bill,
-                              settings,
-                              language: reminderLang,
-                            })}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={`Send ${reminderLang === 'bn' ? 'Bengali/Banglish' : 'English'} payment reminder on WhatsApp`}
-                            className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
-                          >
-                            <MessageCircle className="h-3.5 w-3.5" />
-                            Send Reminder
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => openPaymentModal(bill)}
-                            className="btn-gold inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-bold"
-                          >
-                            <IndianRupee className="h-3.5 w-3.5" />
-                            Receive Payment
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onOpenPaymentLedger(bill)}
-                            className="btn-navy inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold"
-                          >
-                            <History className="h-3.5 w-3.5 text-[#D4AF37]" />
-                            Payment Ledger
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onOpenBillPreview(bill, settings.defaultPrintSize)}
-                            className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E8DFD1] bg-white px-3 text-xs font-semibold text-[#0B132B] transition-colors hover:bg-[#FAF7F2]"
-                          >
-                            <Printer className="h-3.5 w-3.5 text-[#B8860B]" />
-                            Bill
-                          </button>
+                      </div>
+                      <div className="font-mono text-xs font-semibold text-[#5C5346] tabular-nums">
+                        {bill.customerMobile || 'No mobile'}
+                      </div>
+                      {khataDesc && (
+                        <div className="mt-1.5 rounded-lg border border-[#E5D3B3] bg-white px-3 py-2 text-xs leading-snug text-[#4A433B]">
+                          {khataDesc}
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#E8DEC8] bg-[#FAF7F2] px-3 py-2.5">
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#6E6354]">
+                          Total
+                        </div>
+                        <div className="mt-0.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums">
+                          {formatINR(bill.grandTotal, false)}
+                        </div>
+                      </div>
+                      <div className="border-l border-[#E8DEC8] pl-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#6E6354]">
+                          Paid
+                        </div>
+                        <div className="mt-0.5 font-mono text-sm font-bold text-emerald-800 tabular-nums">
+                          {formatINR(bill.amountPaid, false)}
+                        </div>
+                      </div>
+                      <div className="border-l border-[#E8DEC8] pl-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#6E6354]">
+                          Balance Due
+                        </div>
+                        <div className="mt-0.5 font-mono text-sm font-extrabold text-red-700 tabular-nums">
+                          {formatINR(bill.balanceDue, false)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => openPaymentModal(bill)}
+                        className="btn-gold inline-flex min-h-[44px] items-center justify-center gap-1.5 px-3 text-xs font-bold"
+                      >
+                        <IndianRupee className="h-4 w-4" />
+                        Receive Due
+                      </button>
+                      <a
+                        href={buildDueReminderWhatsAppUrl({
+                          invoice: bill,
+                          settings,
+                          language: reminderLang,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-[10px] bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800"
+                      >
+                        <MessageCircle className="h-4 w-4" />
+                        WhatsApp
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPaymentLedger(bill)}
+                        className="btn-navy inline-flex min-h-[42px] items-center justify-center gap-1.5 px-3 text-xs font-bold"
+                      >
+                        <History className="h-3.5 w-3.5 text-[#D4AF37]" />
+                        Ledger
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenBillPreview(bill, settings.defaultPrintSize)}
+                        className="btn-secondary inline-flex min-h-[42px] items-center justify-center gap-1.5 px-3 text-xs font-bold"
+                      >
+                        <Printer className="h-3.5 w-3.5 text-[#B8860B]" />
+                        Print Bill
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+
+            {/* Structured Desktop Table (md+) */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full min-w-[960px] border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-[#D4AF37]/40 bg-[#0B132B] text-xs font-bold text-[#F5E6C4]">
+                    <th className="py-3.5 pl-5 pr-3">Date &amp; Invoice</th>
+                    <th className="px-3 py-3.5">Customer &amp; ID</th>
+                    <th className="px-3 py-3.5">Mobile</th>
+                    <th className="px-3 py-3.5">Bill Type</th>
+                    <th className="px-3 py-3.5 text-right">Grand Total (₹)</th>
+                    <th className="px-3 py-3.5 text-right">Paid / Adv (₹)</th>
+                    <th className="px-3 py-3.5 text-right">Balance Due (₹)</th>
+                    <th className="py-3.5 pl-3 pr-5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E8DEC8] text-sm">
+                  {filteredDueBills.map((bill) => {
+                    const isPurono = isOpeningDueInvoice(bill);
+                    const khataDesc = isPurono ? getOpeningDueDescription(bill) : '';
+                    return (
+                      <tr
+                        key={bill.invoiceNumber}
+                        className={`transition-colors ${
+                          isPurono ? 'bg-[#FEF9EC]/45 hover:bg-[#FEF9EC]/80' : 'hover:bg-[#FEF9EC]/60'
+                        }`}
+                      >
+                        <td className="py-3.5 pl-5 pr-3 align-top">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-sm font-bold text-[#0B132B]">
+                              {bill.invoiceNumber}
+                            </span>
+                            {isPurono && (
+                              <span className="inline-flex items-center gap-1 rounded-md border border-[#D4AF37] bg-[#FEF9EC] px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[#785106]">
+                                <BookOpen className="h-2.5 w-2.5" />
+                                Purono Khata
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 font-mono text-xs text-[#6E6354] tabular-nums">
+                            {formatDateDisplay(bill.date)}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3.5 align-top">
+                          <div className="font-semibold text-[#0B132B]">
+                            {bill.customerName || 'Walk-in Customer'}
+                          </div>
+                          {bill.customerId && (
+                            <div className="font-mono text-xs font-bold text-[#B8860B]">
+                              {bill.customerId}
+                            </div>
+                          )}
+                          {khataDesc && (
+                            <div className="mt-1.5 max-w-xs rounded-md border border-[#E5D3B3] bg-white px-2.5 py-1.5 text-xs leading-snug text-[#4A433B]">
+                              {khataDesc}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 align-top font-mono text-xs font-semibold text-[#4A433B] tabular-nums">
+                          {bill.customerMobile || '—'}
+                        </td>
+                        <td className="px-3 py-3.5 align-top">
+                          {isPurono ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[#D4AF37] bg-[#FEF9EC] px-2 py-0.5 text-[11px] font-bold text-[#785106] whitespace-nowrap">
+                              Purono Khata
+                            </span>
+                          ) : bill.billMode === 'TAX_INVOICE' ? (
+                            <span className="inline-flex items-center rounded-md border border-[#0B132B]/20 bg-[#0B132B] px-2 py-0.5 text-[11px] font-bold text-[#F5E6C4] whitespace-nowrap">
+                              Tax Invoice
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-md border border-[#D6C7B2] bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-bold text-[#0B132B] whitespace-nowrap">
+                              Cash Memo
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 align-top text-right font-mono font-semibold text-[#0B132B] tabular-nums">
+                          {formatINR(bill.grandTotal)}
+                        </td>
+                        <td className="px-3 py-3.5 align-top text-right font-mono font-medium text-emerald-800 tabular-nums">
+                          {formatINR(bill.amountPaid)}
+                        </td>
+                        <td className="px-3 py-3.5 align-top text-right font-mono text-base font-extrabold text-red-700 tabular-nums">
+                          {formatINR(bill.balanceDue)}
+                        </td>
+                        <td className="py-3.5 pl-3 pr-5 align-top">
+                          <div className="flex items-center justify-end gap-2">
+                            <a
+                              href={buildDueReminderWhatsAppUrl({
+                                invoice: bill,
+                                settings,
+                                language: reminderLang,
+                              })}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={`Send ${reminderLang === 'bn' ? 'Bengali/Banglish' : 'English'} payment reminder on WhatsApp`}
+                              className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                              Send Reminder
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => openPaymentModal(bill)}
+                              className="btn-gold inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-bold"
+                            >
+                              <IndianRupee className="h-3.5 w-3.5" />
+                              Receive Payment
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenPaymentLedger(bill)}
+                              className="btn-navy inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-bold"
+                            >
+                              <History className="h-3.5 w-3.5 text-[#D4AF37]" />
+                              Payment Ledger
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenBillPreview(bill, settings.defaultPrintSize)}
+                              className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E8DEC8] bg-white px-3 text-xs font-semibold text-[#0B132B] transition-colors hover:bg-[#FAF7F2]"
+                            >
+                              <Printer className="h-3.5 w-3.5 text-[#B8860B]" />
+                              Bill
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
 
       {/* Receive Payment / Receipt Modal */}
       {selectedInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-3 sm:p-4 backdrop-blur-xs">
+          <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
               <div>
                 <h3 className="font-display text-lg font-bold text-[#F5E6C4]">
                   {receiptData ? 'Due Payment Receipt' : 'Receive Due Payment'}
@@ -768,14 +881,14 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
                 type="button"
                 onClick={closePaymentModal}
                 aria-label="Close modal"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#F5E6C4]/80 transition-colors hover:bg-white/10 hover:text-white"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#F5E6C4]/80 transition-colors hover:bg-white/10 hover:text-white"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
             {!receiptData ? (
-              <form onSubmit={handleSubmitPayment} className="space-y-4 p-5">
+              <form onSubmit={handleSubmitPayment} className="flex-1 space-y-4 overflow-y-auto p-5">
                 <div className="grid grid-cols-3 gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] p-3.5 text-center">
                   <div>
                     <div className="text-[11px] font-semibold text-[#6E6354]">Grand Total</div>
@@ -891,7 +1004,7 @@ export const BakirKhataTab: React.FC<BakirKhataTabProps> = ({
                 </div>
               </form>
             ) : (
-              <div className="space-y-4 p-5">
+              <div className="flex-1 space-y-4 overflow-y-auto p-5">
                 <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
                   <CheckCircle2 className="h-4 w-4 text-emerald-700" />
                   Payment recorded! Remaining balance: {formatINR(receiptData.remainingBalance)}

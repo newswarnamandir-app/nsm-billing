@@ -4,6 +4,7 @@ import {
   BondhokiLoan,
   Invoice,
   MetalCategory,
+  OldExchangeRow,
   OldMetalExchange,
   PaymentHistoryEntry,
   PaymentMode,
@@ -26,6 +27,73 @@ export function round2(val: number): number {
 export function round3(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Number(val.toFixed(3));
+}
+
+/**
+ * Returns YYYY-MM-DD in India Standard Time (Asia/Kolkata), avoiding UTC date
+ * drift between 12:00 AM and 5:30 AM IST.
+ */
+export function formatDateIST(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    // Fallback: manual UTC+5:30 offset if Intl timezone data is unavailable
+    const istMs = date.getTime() + 5.5 * 60 * 60 * 1000;
+    return new Date(istMs).toISOString().slice(0, 10);
+  }
+}
+
+export function getTodayIST(offsetDays = 0): string {
+  const target = offsetDays ? new Date(Date.now() + offsetDays * 86400000) : new Date();
+  return formatDateIST(target);
+}
+
+/**
+ * Masks any 12-digit Aadhaar number to XXXX-XXXX-1234 for customer privacy & compliance.
+ * Preserves partial input (< 12 digits) while typing; masks immediately upon 12 digits or paste.
+ */
+export function maskAadhaar(raw: string | undefined | null): string {
+  const str = String(raw ?? '').trim();
+  if (!str) return '';
+  if (/^X{4}-X{4}-\d{4}$/i.test(str)) {
+    return str.toUpperCase();
+  }
+  const digits = str.replace(/\D/g, '');
+  if (digits.length >= 12) {
+    return `XXXX-XXXX-${digits.slice(-4)}`;
+  }
+  return str;
+}
+
+/**
+ * Masks any embedded 12-digit Aadhaar sequence inside a free-text KYC field
+ * (e.g. "Aadhaar: 1234 5678 9012" -> "Aadhaar: XXXX-XXXX-9012").
+ */
+export function maskKycId(raw: string | undefined | null): string {
+  const str = String(raw ?? '').trim();
+  if (!str) return '';
+  return str.replace(/\b(\d{4})[\s-]?(\d{4})[\s-]?(\d{4})\b/g, 'XXXX-XXXX-$3');
+}
+
+/**
+ * Neutralizes spreadsheet formula injection in CSV / Excel exports by prefixing
+ * strings beginning with =, +, -, @, tab, or carriage return with a single quote.
+ */
+export function sanitizeSpreadsheetCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  const str = String(value);
+  if (/^[\t\r\s]*[=+\-@]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
 }
 
 export function convertStoneToGrams(weight: number, unit: StoneWeightUnit): number {
@@ -105,17 +173,30 @@ export function calculateDerivedGoldRates(
   >
 ): { rate22k: number; rate18k: number; rate14k: number; rate9k: number } {
   const safe24 = Math.max(0, Number(rate24k) || 0);
-  const m22 = Math.max(0, Number(markups?.markup22kPct ?? 0) || 0);
-  const m18 = Math.max(0, Number(markups?.markup18kPct ?? 2) || 0);
-  const m14 = Math.max(0, Number(markups?.markup14kPct ?? 3) || 0);
-  const m9 = Math.max(0, Number(markups?.markup9kPct ?? 4) || 0);
+  const m22 = Math.min(15, Math.max(0, Number(markups?.markup22kPct ?? 0) || 0));
+  const m18 = Math.min(15, Math.max(0, Number(markups?.markup18kPct ?? 2) || 0));
+  const m14 = Math.min(15, Math.max(0, Number(markups?.markup14kPct ?? 3) || 0));
+  const m9 = Math.min(15, Math.max(0, Number(markups?.markup9kPct ?? 4) || 0));
+
+  const factor22 = Number((0.916 + m22 / 100).toFixed(4));
+  const factor18 = Number((0.75 + m18 / 100).toFixed(4));
+  const factor14 = Number((0.585 + m14 / 100).toFixed(4));
+  const factor9 = Number((0.375 + m9 / 100).toFixed(4));
 
   return {
-    rate22k: Math.round(safe24 * (0.916 + m22 / 100)),
-    rate18k: Math.round(safe24 * (0.75 + m18 / 100)),
-    rate14k: Math.round(safe24 * (0.585 + m14 / 100)),
-    rate9k: Math.round(safe24 * (0.375 + m9 / 100)),
+    rate22k: Math.round(safe24 * factor22),
+    rate18k: Math.round(safe24 * factor18),
+    rate14k: Math.round(safe24 * factor14),
+    rate9k: Math.round(safe24 * factor9),
   };
+}
+
+export function derive24kFrom22k(rate22k: number, markup22kPct = 0): number {
+  const safe22 = Math.max(0, Number(rate22k) || 0);
+  if (safe22 <= 0) return 0;
+  const m22 = Math.min(15, Math.max(0, Number(markup22kPct) || 0));
+  const factor22 = Number((0.916 + m22 / 100).toFixed(4));
+  return factor22 > 0 ? Math.round(safe22 / factor22) : Math.round(safe22 / 0.916);
 }
 
 export const ALL_STAFF_PERMISSIONS: Array<{
@@ -207,6 +288,31 @@ export function isAdvanceOrderInvoice(
   return inv.billMode === 'ORDER' || inv.billType === 'ORDER' || inv.billMode === 'ESTIMATE';
 }
 
+export function isConvertedOrderInvoice(
+  inv: Pick<Invoice, 'status' | 'billMode' | 'billType' | 'convertedToInvoiceNo'> | null | undefined
+): boolean {
+  if (!inv) return false;
+  return (
+    inv.status === 'CONVERTED' ||
+    (isAdvanceOrderInvoice(inv) && Boolean(inv.convertedToInvoiceNo))
+  );
+}
+
+/**
+ * True only for active finalized sales (CASH_MEMO / TAX_INVOICE).
+ * Excludes CANCELLED, CONVERTED, OPENING_DUE, ORDER, and ESTIMATE records
+ * so FY Sales Revenue, ₹40L GST Radar, CA Sales Register, and Customer totalSpent
+ * never double-count advances or opening balances.
+ */
+export function isRevenueCountingBill(
+  inv: Pick<Invoice, 'status' | 'billMode' | 'billType' | 'convertedToInvoiceNo'> | null | undefined
+): boolean {
+  if (!inv) return false;
+  if (inv.status === 'CANCELLED' || isConvertedOrderInvoice(inv)) return false;
+  if (isOpeningDueInvoice(inv) || isAdvanceOrderInvoice(inv)) return false;
+  return true;
+}
+
 export function convertBhoriAnaRottiToGrams(bhori: number, ana: number, rotti: number): number {
   const b = Math.max(0, Number(bhori) || 0);
   const a = Math.max(0, Number(ana) || 0);
@@ -226,8 +332,10 @@ export function getCurrentIndianFinancialYear(refDate: Date = new Date()): {
   startIso: string;
   endIso: string;
 } {
-  const year = refDate.getFullYear();
-  const month = refDate.getMonth() + 1; // 1..12
+  const istToday = formatDateIST(refDate);
+  const [yStr, mStr] = istToday.split('-');
+  const year = parseInt(yStr, 10) || refDate.getFullYear();
+  const month = parseInt(mStr, 10) || refDate.getMonth() + 1;
   const fyStartYear = month >= 4 ? year : year - 1;
   const fyEndYear = fyStartYear + 1;
   const shortEnd = String(fyEndYear).slice(-2);
@@ -268,15 +376,15 @@ export function recalculateItem(item: BillItem): BillItem {
   const stoneGrams = convertStoneToGrams(stoneWeight, item.stoneWeightUnit);
   const netWeight = round3(Math.max(0, grossWeight - stoneGrams));
   const metalRate = Math.max(0, Number(item.metalRate) || 0);
-  const metalValue = round2(netWeight * metalRate);
+  const metalValue = Math.round(netWeight * metalRate);
   const makingChargeValue = Math.max(0, Number(item.makingChargeValue) || 0);
-  const makingAmount = round2(
+  const makingAmount = Math.round(
     item.makingChargeUnit === '%'
       ? (metalValue * makingChargeValue) / 100
       : netWeight * makingChargeValue
   );
-  const stoneValue = Math.max(0, Number(item.stoneValue) || 0);
-  const hallmarkCharge = Math.max(0, Number(item.hallmarkCharge) || 0);
+  const stoneValue = Math.round(Math.max(0, Number(item.stoneValue) || 0));
+  const hallmarkCharge = Math.round(Math.max(0, Number(item.hallmarkCharge) || 0));
   const rowTotal = Math.round(metalValue + makingAmount + stoneValue + hallmarkCharge);
   const huidCode = (item.huidCode || '')
     .toUpperCase()
@@ -312,6 +420,88 @@ export function calculateOldExchange(
     purityPercent,
     ratePerGm,
     exchangeValue,
+  };
+}
+
+export function calculateOldExchangeRow(row: OldExchangeRow): OldExchangeRow {
+  const calc = calculateOldExchange({
+    grossWeight: row.grossWeight,
+    purityPercent: row.purityPercent,
+    ratePerGm: row.ratePerGm,
+  });
+  return {
+    id: row.id || `ex-${Date.now()}`,
+    metalType: row.metalType === 'Old Silver' ? 'Old Silver' : 'Old Gold',
+    grossWeight: calc.grossWeight,
+    purityPercent: calc.purityPercent,
+    ratePerGm: calc.ratePerGm,
+    exchangeValue: calc.exchangeValue,
+  };
+}
+
+export function normalizeOldExchangeItems(
+  invoice: Pick<Invoice, 'oldExchange' | 'oldExchangeItems'>
+): OldExchangeRow[] {
+  if (Array.isArray(invoice.oldExchangeItems) && invoice.oldExchangeItems.length > 0) {
+    return invoice.oldExchangeItems.map((row, idx) =>
+      calculateOldExchangeRow({
+        ...row,
+        id: row.id || `ex-${idx + 1}`,
+      })
+    );
+  }
+  const legacy = invoice.oldExchange;
+  if (legacy && ((Number(legacy.grossWeight) || 0) > 0 || (Number(legacy.exchangeValue) || 0) > 0)) {
+    return [
+      calculateOldExchangeRow({
+        id: 'ex-legacy-1',
+        metalType: 'Old Gold',
+        grossWeight: Number(legacy.grossWeight) || 0,
+        purityPercent: Number(legacy.purityPercent) || 91.6,
+        ratePerGm: Number(legacy.ratePerGm) || 0,
+        exchangeValue: Number(legacy.exchangeValue) || 0,
+      }),
+    ];
+  }
+  return [];
+}
+
+export function aggregateOldExchangeItems(rows: OldExchangeRow[]): OldMetalExchange {
+  const cleanRows = rows.map(calculateOldExchangeRow);
+  const activeRows = cleanRows.filter((r) => r.grossWeight > 0 || r.exchangeValue > 0);
+  if (activeRows.length === 0) {
+    return {
+      grossWeight: 0,
+      purityPercent: 91.6,
+      ratePerGm: 0,
+      exchangeValue: 0,
+    };
+  }
+  if (activeRows.length === 1) {
+    const only = activeRows[0];
+    return {
+      grossWeight: only.grossWeight,
+      purityPercent: only.purityPercent,
+      ratePerGm: only.ratePerGm,
+      exchangeValue: only.exchangeValue,
+    };
+  }
+  const totalGross = round3(activeRows.reduce((s, r) => s + r.grossWeight, 0));
+  const totalValue = Math.round(activeRows.reduce((s, r) => s + r.exchangeValue, 0));
+  const weightedPurity =
+    totalGross > 0
+      ? round2(activeRows.reduce((s, r) => s + r.grossWeight * r.purityPercent, 0) / totalGross)
+      : 91.6;
+  const effectivePureWeight = activeRows.reduce(
+    (s, r) => s + r.grossWeight * (r.purityPercent / 100),
+    0
+  );
+  const effectiveRate = effectivePureWeight > 0 ? Math.round(totalValue / effectivePureWeight) : 0;
+  return {
+    grossWeight: totalGross,
+    purityPercent: weightedPurity,
+    ratePerGm: effectiveRate,
+    exchangeValue: totalValue,
   };
 }
 
@@ -705,8 +895,7 @@ export function buildWhatsAppSummaryText(invoice: Invoice, settings: ShopSetting
           const notePart = item.sizeNote?.trim() ? ` (${item.sizeNote.trim()})` : '';
           const metalLabel = getMetalDisplayLabel(item.metalCategory, item.customMetalName);
           const wtLabel = isOrder ? 'Est. Wt' : 'Net Wt';
-          const ratePart = isOrder && item.metalRate > 0 ? ` @ Locked ₹${item.metalRate}/g` : '';
-          return `${idx + 1}. ${item.itemName || 'Jewellery Item'}${notePart} (${metalLabel})${huid}\n   ${wtLabel}: ${round3(Number(item.netWeight) || 0).toFixed(3)}g${ratePart} | Total: ${formatRs(item.rowTotal)}`;
+          return `${idx + 1}. ${item.itemName || 'Jewellery Item'}${notePart} (${metalLabel})${huid}\n   ${wtLabel}: ${round3(Number(item.netWeight) || 0).toFixed(3)}g | Total: ${formatRs(item.rowTotal)}`;
         })
         .join('\n');
 
@@ -721,13 +910,6 @@ export function buildWhatsAppSummaryText(invoice: Invoice, settings: ShopSetting
     `${isOrder ? 'Booking Date' : 'Date'}: ${formatDateDisplay(invoice.date)}`,
     isOrder && invoice.expectedDeliveryDate
       ? `Expected Delivery: ${formatDateDisplay(invoice.expectedDeliveryDate)}`
-      : '',
-    isOrder
-      ? invoice.isRateLocked === false
-        ? `Rate Status: NOT Locked (Advance below required ${settings.minAdvanceLockPct ?? 50}% — Prevailing Delivery Date Rate Applies)`
-        : invoice.rateLockOverride && invoice.rateLockedBy
-          ? `Rate Status: Locked @ Booking Rate (Override by ${invoice.rateLockedBy})`
-          : `Rate Status: Locked @ Booking Rate`
       : '',
     `Customer: ${invoice.customerName || 'Walk-in Customer'}${invoice.customerId ? ` (${invoice.customerId})` : ''}`,
     `------------------------------`,
@@ -744,8 +926,15 @@ export function buildWhatsAppSummaryText(invoice: Invoice, settings: ShopSetting
     lines.push(`CGST (1.5%): ${formatRs(invoice.cgst)}`);
     lines.push(`SGST (1.5%): ${formatRs(invoice.sgst)}`);
   }
-  if (invoice.oldExchange.exchangeValue > 0) {
-    lines.push(`Less: Old Gold Exchange Credit: -${formatRs(invoice.oldExchange.exchangeValue)}`);
+  const exchangeRows = normalizeOldExchangeItems(invoice).filter((r) => r.exchangeValue > 0);
+  if (exchangeRows.length > 0) {
+    exchangeRows.forEach((row) => {
+      lines.push(
+        `Less: ${row.metalType} Exchange (${row.grossWeight.toFixed(3)}g @ ${row.purityPercent}%): -${formatRs(row.exchangeValue)}`
+      );
+    });
+  } else if (invoice.oldExchange.exchangeValue > 0) {
+    lines.push(`Less: Old Metal Exchange Credit: -${formatRs(invoice.oldExchange.exchangeValue)}`);
   }
   if (invoice.roundOff && Math.abs(invoice.roundOff) > 0) {
     const sign = invoice.roundOff > 0 ? '+' : '-';
@@ -1050,12 +1239,12 @@ export function buildPaymentStatementWhatsAppUrl(
 }
 
 export function calculateBondhokiInterest(loan: BondhokiLoan, asOfDateIso?: string) {
-  const startStr = loan.loanDate || new Date().toISOString().slice(0, 10);
+  const startStr = loan.loanDate || getTodayIST();
   const endStr =
     asOfDateIso ||
     (loan.status === 'RELEASED' && loan.releasedDate
       ? loan.releasedDate
-      : new Date().toISOString().slice(0, 10));
+      : getTodayIST());
 
   const start = new Date(`${startStr}T00:00:00`);
   const end = new Date(`${endStr}T00:00:00`);
@@ -1115,7 +1304,7 @@ export function buildBondhokiWhatsAppText(loan: BondhokiLoan, settings: ShopSett
       ? `Released Date: ${formatDateDisplay(loan.releasedDate)}`
       : `Due Date: ${formatDateDisplay(loan.dueDate)}`,
     `Customer: ${loan.customerName}`,
-    `KYC ID: ${loan.kycId}`,
+    `KYC Status: Verified on file`,
     `------------------------------`,
     `Item: ${loan.itemDescription} (${loan.metal})`,
     `Gross Wt: ${(Number(loan.grossWeight) || 0).toFixed(3)} gm | Net Wt: ${(Number(loan.netWeight) || 0).toFixed(3)} gm`,

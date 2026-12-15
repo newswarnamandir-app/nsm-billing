@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ChevronDown,
   Edit3,
+  Globe,
+  Home,
   LogOut,
   Menu,
   RefreshCw,
@@ -13,6 +16,7 @@ import { BondhokiTab } from './components/BondhokiTab';
 import { CashOutflowModal } from './components/CashOutflowModal';
 import { CustomersTab } from './components/CustomersTab';
 import { DashboardTab } from './components/DashboardTab';
+import { HomeHubTab } from './components/HomeHubTab';
 import { PrintPreviewModal } from './components/InvoicePrintView';
 import { LoginScreen } from './components/LoginScreen';
 import { KarigorLedgerTab } from './components/KarigorLedgerTab';
@@ -30,6 +34,7 @@ import {
   AppTab,
   AppUser,
   BillItem,
+  BillMode,
   BondhokiLoan,
   CashOutflowEntry,
   Customer,
@@ -47,14 +52,19 @@ import {
   SwarnaSanchayScheme,
 } from './types';
 import {
+  aggregateOldExchangeItems,
   calculateDerivedGoldRates,
   calculateInvoiceTotals,
   calculateOldExchange,
+  derive24kFrom22k,
   generateNextInvoiceNumber,
   generateNextOrderNumber,
   getDefaultRateForCategory,
   getEffectiveStaffPermissions,
+  getTodayIST,
   isAdvanceOrderInvoice,
+  maskAadhaar,
+  normalizeOldExchangeItems,
   normalizePaymentHistory,
   normalizeSplitPayments,
   recalculateItem,
@@ -73,6 +83,7 @@ import {
   loadBills,
   loadBondhokiLoans,
   loadCashOutflows,
+  loadDraftInvoice,
   loadKarigorEntries,
   loadRateHistory,
   loadSchemes,
@@ -81,10 +92,12 @@ import {
   loadStockItems,
   loadStoredCustomers,
   loadUsers,
+  mergeRemoteSettingsSafely,
   saveBills,
   saveBondhokiLoans,
   saveCashOutflows,
   saveCustomers,
+  saveDraftInvoice,
   saveKarigorEntries,
   saveRateHistory,
   saveSchemes,
@@ -112,29 +125,44 @@ interface NavGroup {
   items: NavMenuItem[];
 }
 
+function resolveDefaultBillMode(settings: ShopSettings): BillMode {
+  const hasGstin = Boolean((settings.gstin || '').trim());
+  if (hasGstin && settings.defaultBillMode === 'TAX_INVOICE') {
+    return 'TAX_INVOICE';
+  }
+  return 'CASH_MEMO';
+}
+
 function createFreshInvoice(
   bills: Invoice[],
   settings: ShopSettings,
-  createdBy?: string
+  createdBy?: string,
+  modeOverride?: Extract<BillMode, 'CASH_MEMO' | 'ORDER' | 'TAX_INVOICE'>
 ): Invoice {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getTodayIST();
+  const effectiveMode: BillMode = modeOverride || resolveDefaultBillMode(settings);
   const item = createEmptyBillItem(settings, 'Gold 22K');
   const oldExchange = calculateOldExchange({
     grossWeight: 0,
     purityPercent: 91.6,
     ratePerGm: 0,
   });
-  const totals = calculateInvoiceTotals([item], oldExchange, 0, settings.defaultBillMode, 0);
+  const totals = calculateInvoiceTotals([item], oldExchange, 0, effectiveMode, 0);
   const nowIso = new Date().toISOString();
 
-  const isOrder = settings.defaultBillMode === 'ORDER';
+  const isOrder = effectiveMode === 'ORDER';
+  const defaultDeliveryDate = getTodayIST(10);
+  const initialLocked = isOrder ? (settings.minAdvanceLockPct ?? 60) <= 0 : undefined;
+
   return {
     id: `inv-${Date.now()}`,
     invoiceNumber: isOrder ? generateNextOrderNumber(bills) : generateNextInvoiceNumber(bills),
     date: today,
-    billMode: settings.defaultBillMode,
-    billType: settings.defaultBillMode,
-    rateLocked: isOrder ? true : undefined,
+    expectedDeliveryDate: isOrder ? defaultDeliveryDate : undefined,
+    billMode: effectiveMode,
+    billType: effectiveMode,
+    rateLocked: initialLocked,
+    isRateLocked: initialLocked,
     rateLockedDate: isOrder ? today : undefined,
     createdBy: createdBy || 'Admin',
     customerMobile: '',
@@ -142,9 +170,10 @@ function createFreshInvoice(
     customerAddress: '',
     items: [item],
     oldExchange,
+    oldExchangeItems: [],
     discount: 0,
     paymentMode: 'Cash',
-    splitPayments: [{ id: 'split-1', mode: 'Cash', amount: 0 }],
+    splitPayments: [],
     amountPaid: 0,
     ...totals,
     createdAt: nowIso,
@@ -152,14 +181,70 @@ function createFreshInvoice(
   };
 }
 
+function parseIsoMs(val?: string): number {
+  if (!val) return 0;
+  const parsed = Date.parse(val);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isDemoSampleId(id?: string): boolean {
+  if (!id) return false;
+  return id.toLowerCase().includes('sample');
+}
+
+/**
+ * Safely merges local and cloud collections without ever wiping offline-created
+ * or locally newer records. Starter demo sample rows are skipped when the cloud
+ * sheet already contains real shop data so demo records never pollute live sheets.
+ */
+function mergeByKeyNewest<T>(
+  localItems: T[],
+  remoteItems: T[],
+  getKey: (item: T) => string,
+  getTimestamp: (item: T) => number,
+  isDemoItem: (item: T) => boolean
+): { merged: T[]; localToPush: T[] } {
+  if (remoteItems.length === 0) {
+    return { merged: localItems, localToPush: [] };
+  }
+
+  const byKey = new Map<string, T>();
+  for (const r of remoteItems) {
+    const key = getKey(r).trim();
+    if (!key) continue;
+    const prev = byKey.get(key);
+    if (!prev || getTimestamp(r) >= getTimestamp(prev)) {
+      byKey.set(key, r);
+    }
+  }
+
+  const localToPush: T[] = [];
+  for (const l of localItems) {
+    if (isDemoItem(l)) continue;
+    const key = getKey(l).trim();
+    if (!key) continue;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, l);
+      localToPush.push(l);
+    } else if (getTimestamp(l) > getTimestamp(existing) + 1000) {
+      byKey.set(key, l);
+      localToPush.push(l);
+    }
+  }
+
+  return { merged: Array.from(byKey.values()), localToPush };
+}
+
 export default function App() {
   const [users, setUsers] = useState<AppUser[]>(() => loadUsers());
   const [currentUser, setCurrentUser] = useState<SessionUser | null>(() => loadSession());
 
-  const [activeTab, setActiveTab] = useState<AppTab>('new-bill');
+  const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [openDropdown, setOpenDropdown] = useState<NavGroupId | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const navContainerRef = useRef<HTMLDivElement>(null);
+  const autoSyncedOnSessionRef = useRef<string | null>(null);
 
   const [settings, setSettings] = useState<ShopSettings>(() => loadSettings());
   const [bills, setBills] = useState<Invoice[]>(() => loadBills());
@@ -197,6 +282,10 @@ export default function App() {
     'ALL' | 'ACTIVE' | 'MATURED' | 'REDEEMED' | 'CLOSED_EARLY'
   >('ALL');
   const [schemeEnrollTrigger, setSchemeEnrollTrigger] = useState(0);
+  const [savedBillsFilter, setSavedBillsFilter] = useState<
+    'ALL' | 'ORDER' | 'CASH_MEMO' | 'TAX_INVOICE' | 'OPENING_DUE' | 'CANCELLED'
+  >('ALL');
+  const [savedBillsFilterTrigger, setSavedBillsFilterTrigger] = useState(0);
   const [estimatorOpen, setEstimatorOpen] = useState(false);
 
   // Expanded 24K Master + 6-Metal Daily Rate Editor state
@@ -209,10 +298,27 @@ export default function App() {
   const [rateDraftSilver, setRateDraftSilver] = useState('');
   const [rateDraftSilver925, setRateDraftSilver925] = useState('');
   const [savingRate, setSavingRate] = useState(false);
+  const [fetchingLiveRate, setFetchingLiveRate] = useState(false);
+  const [liveRateNotice, setLiveRateNotice] = useState<{
+    tone: 'success' | 'info' | 'error';
+    text: string;
+  } | null>(null);
 
-  const [draftInvoice, setDraftInvoice] = useState<Invoice>(() =>
-    createFreshInvoice(loadBills(), loadSettings(), loadSession()?.fullName || 'Admin')
-  );
+  const restoredDraftRef = useRef(false);
+  const [draftInvoice, setDraftInvoice] = useState<Invoice>(() => {
+    const initialBills = loadBills();
+    const savedDraft = loadDraftInvoice();
+    if (
+      savedDraft &&
+      Array.isArray(savedDraft.items) &&
+      savedDraft.items.length > 0 &&
+      !initialBills.some((b) => b.invoiceNumber === savedDraft.invoiceNumber)
+    ) {
+      restoredDraftRef.current = true;
+      return savedDraft;
+    }
+    return createFreshInvoice(initialBills, loadSettings(), loadSession()?.fullName || 'Admin');
+  });
   const [editingOriginalInvoiceNo, setEditingOriginalInvoiceNo] = useState<string | null>(null);
   const [savingBill, setSavingBill] = useState(false);
   const [syncingSheet, setSyncingSheet] = useState(false);
@@ -260,9 +366,89 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3800);
+    const timer = setTimeout(() => setToast(null), 4200);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  const hasUnsavedDraft = useMemo(() => {
+    if (editingOriginalInvoiceNo !== null) {
+      const saved = bills.find((b) => b.invoiceNumber === editingOriginalInvoiceNo);
+      if (!saved) return false;
+      const itemSig = (inv: Invoice) =>
+        inv.items
+          .map((i) => `${i.itemName}|${i.grossWeight}|${i.stoneWeight}|${i.metalRate}|${i.rowTotal}`)
+          .join('||');
+      return (
+        saved.customerName !== draftInvoice.customerName ||
+        saved.customerMobile !== draftInvoice.customerMobile ||
+        saved.billMode !== draftInvoice.billMode ||
+        Math.abs((Number(saved.discount) || 0) - (Number(draftInvoice.discount) || 0)) > 0.01 ||
+        Math.abs((Number(saved.amountPaid) || 0) - (Number(draftInvoice.amountPaid) || 0)) > 0.01 ||
+        Math.abs((Number(saved.grandTotal) || 0) - (Number(draftInvoice.grandTotal) || 0)) > 0.01 ||
+        Math.abs(
+          (Number(saved.oldExchange?.exchangeValue) || 0) -
+            (Number(draftInvoice.oldExchange?.exchangeValue) || 0)
+        ) > 0.01 ||
+        itemSig(saved) !== itemSig(draftInvoice)
+      );
+    }
+
+    return Boolean(
+      draftInvoice.customerName.trim() ||
+        draftInvoice.customerMobile.trim() ||
+        (Number(draftInvoice.oldExchange?.grossWeight) || 0) > 0 ||
+        (Number(draftInvoice.amountPaid) || 0) > 0 ||
+        draftInvoice.items.some(
+          (it) =>
+            it.itemName.trim() !== '' ||
+            (Number(it.grossWeight) || 0) > 0 ||
+            (Number(it.rowTotal) || 0) > 0
+        )
+    );
+  }, [bills, draftInvoice, editingOriginalInvoiceNo]);
+
+  // Auto-save unsaved new bill draft so phone reload or accidental refresh never loses counter work
+  useEffect(() => {
+    if (editingOriginalInvoiceNo === null && hasUnsavedDraft) {
+      saveDraftInvoice(draftInvoice);
+    } else if (editingOriginalInvoiceNo === null && !hasUnsavedDraft) {
+      saveDraftInvoice(null);
+    }
+  }, [draftInvoice, editingOriginalInvoiceNo, hasUnsavedDraft]);
+
+  // Notify once if a draft bill was recovered from localStorage after a reload
+  useEffect(() => {
+    if (restoredDraftRef.current) {
+      restoredDraftRef.current = false;
+      showToast(
+        'Recovered your unsaved counter bill draft automatically. Review or click Save Bill.',
+        'info'
+      );
+    }
+  }, [showToast]);
+
+  // Warn before closing/reloading browser tab if an unsaved bill has data
+  useEffect(() => {
+    if (!hasUnsavedDraft) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedDraft]);
+
+  // Alert immediately if browser localStorage hits quota (e.g., too many large stock photos)
+  useEffect(() => {
+    const handleQuota = () => {
+      showToast(
+        'Device storage is almost full! Download a JSON Backup in Settings or remove old stock photos so bills keep saving safely.',
+        'error'
+      );
+    };
+    window.addEventListener('swarnalekha:storage-quota', handleQuota);
+    return () => window.removeEventListener('swarnalekha:storage-quota', handleQuota);
+  }, [showToast]);
 
   // Close open header dropdown on outside click or Escape key
   useEffect(() => {
@@ -291,28 +477,125 @@ export default function App() {
     setMobileMenuOpen(false);
   }, []);
 
+  const handleStartBillModeFromHome = useCallback(
+    (mode: Extract<BillMode, 'CASH_MEMO' | 'ORDER' | 'TAX_INVOICE'>) => {
+      if (editingOriginalInvoiceNo !== null || !hasUnsavedDraft) {
+        saveDraftInvoice(null);
+        setEditingOriginalInvoiceNo(null);
+        setDraftInvoice(
+          createFreshInvoice(bills, settings, currentUser?.fullName || 'Admin', mode)
+        );
+      } else {
+        setDraftInvoice((prev) => {
+          const isOrder = mode === 'ORDER';
+          const nextInvNo = isOrder
+            ? prev.invoiceNumber.startsWith('INV-')
+              ? prev.invoiceNumber.replace(/^INV-/, 'ORD-')
+              : prev.invoiceNumber
+            : prev.invoiceNumber.startsWith('ORD-')
+              ? prev.invoiceNumber.replace(/^ORD-/, 'INV-')
+              : prev.invoiceNumber;
+          const defaultDeliv = getTodayIST(10);
+          const totals = calculateInvoiceTotals(
+            prev.items,
+            prev.oldExchange,
+            Number(prev.discount) || 0,
+            mode,
+            Number(prev.amountPaid) || 0
+          );
+          const minLockPct = Number(settings.minAdvanceLockPct ?? 60);
+          const advPct =
+            totals.grandTotal > 0
+              ? round2(((Number(prev.amountPaid) || 0) / totals.grandTotal) * 100)
+              : 0;
+          const autoLocked = totals.grandTotal > 0 && advPct >= minLockPct;
+          const resolvedLocked = isOrder
+            ? prev.rateLockManualOverride === 'LOCKED'
+              ? true
+              : prev.rateLockManualOverride === 'UNLOCKED'
+                ? false
+                : autoLocked
+            : undefined;
+          return {
+            ...prev,
+            invoiceNumber: nextInvNo,
+            billMode: mode,
+            billType: mode,
+            expectedDeliveryDate: isOrder
+              ? prev.expectedDeliveryDate || defaultDeliv
+              : undefined,
+            isRateLocked: resolvedLocked,
+            rateLocked: resolvedLocked,
+            advancePctAtBooking: isOrder ? advPct : undefined,
+            rateLockedDate: isOrder && resolvedLocked ? prev.rateLockedDate || prev.date : undefined,
+            ...totals,
+          };
+        });
+      }
+      setActiveTab('new-bill');
+    },
+    [bills, currentUser?.fullName, editingOriginalInvoiceNo, hasUnsavedDraft, settings]
+  );
+
+  const handleOpenViewOrders = useCallback(() => {
+    setSavedBillsFilter('ORDER');
+    setSavedBillsFilterTrigger((n) => n + 1);
+    setActiveTab('saved-bills');
+  }, []);
+
+  const handleOpenSavedBills = useCallback(() => {
+    setSavedBillsFilter('ALL');
+    setSavedBillsFilterTrigger((n) => n + 1);
+    setActiveTab('saved-bills');
+  }, []);
+
   // 6 Clean Grouped Navigation Dropdown Menus (filtered by Granular Staff Permissions)
   const navGroups: NavGroup[] = useMemo(() => {
     const groups: NavGroup[] = [];
 
     const billingItems: NavMenuItem[] = [];
     if (canUseTab('new-bill')) {
-      billingItems.push({
-        id: 'new-bill',
-        label: 'New Bill / Advance Order',
-        description: 'Create Advance Order (Rate Lock), Cash Memo or Tax Invoice',
-        isActive: activeTab === 'new-bill',
-        onSelect: () => navigateAndClose(() => setActiveTab('new-bill')),
-      });
+      billingItems.push(
+        {
+          id: 'new-cash-memo',
+          label: 'Cash Memo (Non-GST)',
+          description: 'Fast non-GST bill with exchange & split payments',
+          isActive: activeTab === 'new-bill' && draftInvoice.billMode === 'CASH_MEMO',
+          onSelect: () => navigateAndClose(() => handleStartBillModeFromHome('CASH_MEMO')),
+        },
+        {
+          id: 'new-advance-order',
+          label: 'Advance Order',
+          description: 'Custom ornament booking with delivery date & 60% rate lock',
+          isActive: activeTab === 'new-bill' && draftInvoice.billMode === 'ORDER',
+          onSelect: () => navigateAndClose(() => handleStartBillModeFromHome('ORDER')),
+        },
+        {
+          id: 'new-tax-invoice',
+          label: 'Tax Invoice (GST 3%)',
+          description: 'CGST 1.5% + SGST 1.5% invoice with HUID & PAN checks',
+          isActive: activeTab === 'new-bill' && draftInvoice.billMode === 'TAX_INVOICE',
+          onSelect: () => navigateAndClose(() => handleStartBillModeFromHome('TAX_INVOICE')),
+        }
+      );
     }
     if (canUseTab('saved-bills')) {
-      billingItems.push({
-        id: 'saved-bills',
-        label: 'Saved Bills & Orders',
-        description: 'Convert orders to final bills, reprint, edit or cancel',
-        isActive: activeTab === 'saved-bills',
-        onSelect: () => navigateAndClose(() => setActiveTab('saved-bills')),
-      });
+      billingItems.push(
+        {
+          id: 'view-orders',
+          label: 'View Orders',
+          description: 'Track customer orders & convert to Cash Memo or Tax Invoice',
+          isActive: activeTab === 'saved-bills' && savedBillsFilter === 'ORDER',
+          onSelect: () => navigateAndClose(() => handleOpenViewOrders()),
+        },
+        {
+          id: 'saved-bills',
+          label: 'Saved Bills',
+          description: 'Search, reprint, edit or cancel saved bills & orders',
+          isActive: activeTab === 'saved-bills' && savedBillsFilter !== 'ORDER',
+          onSelect: () => navigateAndClose(() => handleOpenSavedBills()),
+        }
+      );
     }
     if (canUseTab('new-bill') || canUseTab('saved-bills')) {
       billingItems.push({
@@ -536,15 +819,20 @@ export default function App() {
     canLogCashOutflow,
     canUseTab,
     cashOutflowModalOpen,
+    draftInvoice.billMode,
     estimatorOpen,
+    handleOpenSavedBills,
+    handleOpenViewOrders,
+    handleStartBillModeFromHome,
     isAdmin,
     navigateAndClose,
+    savedBillsFilter,
     settings.enableBondhoki,
     settings.enableScheme,
   ]);
 
   const allowedAppTabs = useMemo(() => {
-    const list: AppTab[] = [];
+    const list: AppTab[] = ['home'];
     if (canUseTab('new-bill')) list.push('new-bill');
     if (canUseTab('saved-bills')) list.push('saved-bills');
     if (canUseTab('ready-stock')) {
@@ -568,30 +856,14 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) return;
     if (!allowedAppTabs.includes(activeTab)) {
-      setActiveTab(allowedAppTabs[0] || 'new-bill');
+      setActiveTab('home');
     }
   }, [activeTab, allowedAppTabs, currentUser]);
 
   const handleLoginSuccess = (session: SessionUser) => {
     saveSession(session);
     setCurrentUser(session);
-    const liveUser = users.find((u) => u.id === session.id) || session;
-    const perms = getEffectiveStaffPermissions(liveUser);
-    const preferredOrder: Array<{ tab: AppTab; perm: StaffPermissionKey; enabled?: boolean }> = [
-      { tab: 'new-bill', perm: 'new-bill' },
-      { tab: 'saved-bills', perm: 'saved-bills' },
-      { tab: 'ready-stock', perm: 'ready-stock' },
-      { tab: 'bakir-khata', perm: 'bakir-khata' },
-      { tab: 'bondhoki', perm: 'bondhoki', enabled: settings.enableBondhoki },
-      { tab: 'swarna-sanchay', perm: 'swarna-sanchay', enabled: settings.enableScheme },
-      { tab: 'dashboard', perm: 'dashboard' },
-    ];
-    const firstAllowed =
-      session.role === 'ADMIN'
-        ? 'new-bill'
-        : preferredOrder.find((item) => item.enabled !== false && perms.has(item.perm))?.tab ||
-          'new-bill';
-    setActiveTab(firstAllowed);
+    setActiveTab('home');
     if (!editingOriginalInvoiceNo) {
       setDraftInvoice((prev) => ({
         ...prev,
@@ -603,11 +875,14 @@ export default function App() {
 
   const handleLogout = () => {
     saveSession(null);
+    autoSyncedOnSessionRef.current = null;
     setCurrentUser(null);
-    setActiveTab('new-bill');
+    setActiveTab('home');
     setOpenDropdown(null);
     setMobileMenuOpen(false);
   };
+
+  // Direct bill mode routing is handled by handleStartBillModeFromHome above.
 
   const handleAddEstimatedItemToBill = (estimatedItem: BillItem) => {
     setDraftInvoice((prev) => {
@@ -635,13 +910,16 @@ export default function App() {
   };
 
   const handleSyncFromSheet = useCallback(
-    async (urlOverride?: string) => {
+    async (urlOverride?: string, options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
       const targetUrl = (urlOverride ?? settings.gasWebAppUrl ?? getStoredGasUrl()).trim();
       if (!targetUrl) {
-        if (currentUser && isAdmin) {
-          setActiveTab('settings');
+        if (!silent) {
+          if (currentUser && isAdmin) {
+            setActiveTab('settings');
+          }
+          showToast('Please paste your Google Apps Script /exec URL in Settings first!', 'error');
         }
-        showToast('Please paste your Google Apps Script /exec URL in Settings first!', 'error');
         return;
       }
 
@@ -653,34 +931,89 @@ export default function App() {
           : Array.isArray(res.invoices)
             ? res.invoices
             : [];
-        const nextBills = remoteBills.length > 0 ? remoteBills : bills;
-        const nextSettings =
-          res.settings && Object.keys(res.settings).length > 0
-            ? { ...settings, ...res.settings, gasWebAppUrl: targetUrl }
-            : { ...settings, gasWebAppUrl: targetUrl };
+        const billsMerge = mergeByKeyNewest(
+          bills,
+          remoteBills,
+          (b) => b.invoiceNumber,
+          (b) => Math.max(parseIsoMs(b.updatedAt), parseIsoMs(b.createdAt), parseIsoMs(b.date)),
+          (b) => isDemoSampleId(b.id)
+        );
+        const nextBills = billsMerge.merged.sort(
+          (a, b) =>
+            Math.max(parseIsoMs(b.updatedAt), parseIsoMs(b.createdAt), parseIsoMs(b.date)) -
+            Math.max(parseIsoMs(a.updatedAt), parseIsoMs(a.createdAt), parseIsoMs(a.date))
+        );
+
+        const nextSettings = mergeRemoteSettingsSafely(settings, res.settings, targetUrl);
+
+        const remoteCustomers = Array.isArray(res.customers) ? res.customers : [];
+        const combinedCustomers =
+          remoteCustomers.length > 0 ? [...remoteCustomers, ...customers] : customers;
         const nextCustomers = deriveCustomersFromBills(
           nextBills,
-          Array.isArray(res.customers) ? res.customers : customers,
+          combinedCustomers,
           nextSettings.shopPrefix
         );
-        const nextLoans =
-          Array.isArray(res.loans) && res.loans.length > 0 ? res.loans : bondhokiLoans;
-        const nextSchemes =
-          Array.isArray(res.schemes) && res.schemes.length > 0 ? res.schemes : schemes;
-        const nextStock =
-          Array.isArray(res.stock) && res.stock.length > 0 ? res.stock : stockItems;
-        const nextRates =
-          Array.isArray(res.rateHistory) && res.rateHistory.length > 0
-            ? res.rateHistory
-            : rateHistory;
-        const nextKarigor =
-          Array.isArray(res.karigorLedger) && res.karigorLedger.length > 0
-            ? res.karigorLedger
-            : karigorEntries;
-        const nextExpenses =
-          Array.isArray(res.expenses) && res.expenses.length > 0
-            ? res.expenses
-            : cashOutflows;
+
+        const remoteLoans = Array.isArray(res.loans) ? res.loans : [];
+        const loansMerge = mergeByKeyNewest(
+          bondhokiLoans,
+          remoteLoans,
+          (l) => l.ticketNo || l.id,
+          (l) => Math.max(parseIsoMs(l.updatedAt), parseIsoMs(l.createdAt), parseIsoMs(l.loanDate)),
+          (l) => isDemoSampleId(l.id)
+        );
+        const nextLoans = loansMerge.merged;
+
+        const remoteSchemes = Array.isArray(res.schemes) ? res.schemes : [];
+        const schemesMerge = mergeByKeyNewest(
+          schemes,
+          remoteSchemes,
+          (s) => s.schemeNo || s.id,
+          (s) => Math.max(parseIsoMs(s.updatedAt), parseIsoMs(s.createdAt), parseIsoMs(s.startDate)),
+          (s) => isDemoSampleId(s.id)
+        );
+        const nextSchemes = schemesMerge.merged;
+
+        const remoteStock = Array.isArray(res.stock) ? res.stock : [];
+        const stockMerge = mergeByKeyNewest(
+          stockItems,
+          remoteStock,
+          (s) => s.id || s.tagCode,
+          (s) => Math.max(parseIsoMs(s.updatedAt), parseIsoMs(s.createdAt)),
+          (s) => isDemoSampleId(s.id)
+        );
+        const nextStock = stockMerge.merged;
+
+        const remoteRates = Array.isArray(res.rateHistory) ? res.rateHistory : [];
+        const ratesMerge = mergeByKeyNewest(
+          rateHistory,
+          remoteRates,
+          (r) => r.date,
+          (r) => Math.max(parseIsoMs(r.updatedAt), parseIsoMs(r.date)),
+          (r) => isDemoSampleId(r.id)
+        );
+        const nextRates = ratesMerge.merged;
+
+        const remoteKarigor = Array.isArray(res.karigorLedger) ? res.karigorLedger : [];
+        const karigorMerge = mergeByKeyNewest(
+          karigorEntries,
+          remoteKarigor,
+          (k) => k.id,
+          (k) => Math.max(parseIsoMs(k.updatedAt), parseIsoMs(k.createdAt), parseIsoMs(k.date)),
+          (k) => isDemoSampleId(k.id)
+        );
+        const nextKarigor = karigorMerge.merged;
+
+        const remoteExpenses = Array.isArray(res.expenses) ? res.expenses : [];
+        const expensesMerge = mergeByKeyNewest(
+          cashOutflows,
+          remoteExpenses,
+          (e) => e.id,
+          (e) => Math.max(parseIsoMs(e.createdAt), parseIsoMs(e.date)),
+          (e) => isDemoSampleId(e.id)
+        );
+        const nextExpenses = expensesMerge.merged;
 
         if (Array.isArray(res.users) && res.users.length > 0) {
           const validRemoteUsers = res.users.filter(
@@ -718,6 +1051,51 @@ export default function App() {
         setSettings(nextSettings);
         saveSettings(nextSettings);
 
+        // Automatically upload any offline-created or locally newer records back to Google Sheet
+        const pushedCounts: string[] = [];
+        for (const inv of billsMerge.localToPush) {
+          await postToGas(targetUrl, {
+            action: 'saveInvoice',
+            invoiceNo: inv.invoiceNumber,
+            originalInvoiceNo: inv.invoiceNumber,
+            invoice: inv,
+            customers: nextCustomers,
+          });
+        }
+        if (billsMerge.localToPush.length > 0) {
+          pushedCounts.push(`${billsMerge.localToPush.length} bill(s)`);
+        }
+        for (const stk of stockMerge.localToPush) {
+          await postToGas(targetUrl, { action: 'saveStock', stockItem: stk });
+        }
+        if (stockMerge.localToPush.length > 0) {
+          pushedCounts.push(`${stockMerge.localToPush.length} stock item(s)`);
+        }
+        for (const loan of loansMerge.localToPush) {
+          await postToGas(targetUrl, { action: 'saveLoan', loan });
+        }
+        if (loansMerge.localToPush.length > 0) {
+          pushedCounts.push(`${loansMerge.localToPush.length} Bondhoki entry(s)`);
+        }
+        for (const sch of schemesMerge.localToPush) {
+          await postToGas(targetUrl, { action: 'saveScheme', scheme: sch });
+        }
+        if (schemesMerge.localToPush.length > 0) {
+          pushedCounts.push(`${schemesMerge.localToPush.length} scheme(s)`);
+        }
+        for (const kar of karigorMerge.localToPush) {
+          await postToGas(targetUrl, { action: 'saveKarigor', karigorEntry: kar });
+        }
+        if (karigorMerge.localToPush.length > 0) {
+          pushedCounts.push(`${karigorMerge.localToPush.length} Karigor entry(s)`);
+        }
+        for (const exp of expensesMerge.localToPush) {
+          await postToGas(targetUrl, { action: 'saveExpense', expense: exp });
+        }
+        if (expensesMerge.localToPush.length > 0) {
+          pushedCounts.push(`${expensesMerge.localToPush.length} cash outflow(s)`);
+        }
+
         if (!editingOriginalInvoiceNo) {
           setDraftInvoice((prev) => ({
             ...prev,
@@ -726,11 +1104,15 @@ export default function App() {
               : generateNextInvoiceNumber(nextBills),
           }));
         }
-        showToast(
-          'Synced bills, orders, stock, expenses, karigor ledger, rates, customers & settings from Google Sheet.',
-          'success'
-        );
-      } else {
+        if (!silent) {
+          showToast(
+            pushedCounts.length > 0
+              ? `Merged Google Sheet safely & uploaded ${pushedCounts.join(', ')} created offline!`
+              : 'Safely merged bills, orders, stock, expenses, karigor ledger, rates, customers & settings from Google Sheet.',
+            'success'
+          );
+        }
+      } else if (!silent) {
         showToast(res.message || 'Could not sync with Google Sheet.', 'error');
       }
       setSyncingSheet(false);
@@ -753,13 +1135,37 @@ export default function App() {
     ]
   );
 
+  // Automatically trigger silent Google Sheet sync right after login (and on reload with saved session)
+  // so Shop Name, Rates, Address, and WhatsApp number stay synced and never reset to blanks.
+  useEffect(() => {
+    if (!currentUser) return;
+    const sessionKey = `${currentUser.id}:${currentUser.username}`;
+    if (autoSyncedOnSessionRef.current === sessionKey) return;
+    const savedGasUrl = (settings.gasWebAppUrl || getStoredGasUrl()).trim();
+    if (!savedGasUrl) return;
+    autoSyncedOnSessionRef.current = sessionKey;
+    void handleSyncFromSheet(savedGasUrl, { silent: true });
+  }, [currentUser, settings.gasWebAppUrl, handleSyncFromSheet]);
+
   const handleSaveBill = async (invoiceToSave: Invoice) => {
     setSavingBill(true);
     const nowIso = new Date().toISOString();
     const recomputedItems = invoiceToSave.items.map(recalculateItem);
-    const recomputedExchange = calculateOldExchange(invoiceToSave.oldExchange);
+    const normalizedExchangeRows = Array.isArray(invoiceToSave.oldExchangeItems)
+      ? normalizeOldExchangeItems(invoiceToSave)
+      : normalizeOldExchangeItems(invoiceToSave);
+    const recomputedExchange =
+      normalizedExchangeRows.length > 0
+        ? aggregateOldExchangeItems(normalizedExchangeRows)
+        : calculateOldExchange(invoiceToSave.oldExchange);
 
-    const normalizedSplits = normalizeSplitPayments(invoiceToSave);
+    const normalizedSplits = Array.isArray(invoiceToSave.splitPayments)
+      ? invoiceToSave.splitPayments.map((row, idx) => ({
+          id: row.id || `split-${idx + 1}`,
+          mode: row.mode,
+          amount: Math.max(0, round2(Number(row.amount) || 0)),
+        }))
+      : normalizeSplitPayments(invoiceToSave);
     const nonZeroSplits = normalizedSplits.filter((row) => (Number(row.amount) || 0) > 0);
     const splitSum = round2(nonZeroSplits.reduce((s, r) => s + (Number(r.amount) || 0), 0));
 
@@ -776,11 +1182,13 @@ export default function App() {
     const laterInstallments = existingHistory.filter(
       (entry) => !entry.id.startsWith('pay-init-') && !entry.id.startsWith('pay-ord-adv-')
     );
+    const laterInstallmentSum = round2(
+      laterInstallments.reduce((s, entry) => s + (Number(entry.amount) || 0), 0)
+    );
 
-    const finalAmountPaid =
-      Array.isArray(invoiceToSave.splitPayments) && invoiceToSave.splitPayments.length > 0
-        ? round2(priorOrderAdvanceSum + splitSum)
-        : round2(Number(invoiceToSave.amountPaid) || 0);
+    const finalAmountPaid = Array.isArray(invoiceToSave.splitPayments)
+      ? round2(priorOrderAdvanceSum + splitSum + laterInstallmentSum)
+      : round2(Number(invoiceToSave.amountPaid) || 0);
     const resolvedPaymentMode = summarizePaymentMode(normalizedSplits);
 
     const recomputedTotals = calculateInvoiceTotals(
@@ -873,6 +1281,7 @@ export default function App() {
       advancePctAtBooking: isOrderBill ? invoiceToSave.advancePctAtBooking : invoiceToSave.advancePctAtBooking,
       items: recomputedItems,
       oldExchange: recomputedExchange,
+      oldExchangeItems: normalizedExchangeRows,
       discount: Number(invoiceToSave.discount) || 0,
       paymentMode: resolvedPaymentMode,
       splitPayments: normalizedSplits,
@@ -905,13 +1314,20 @@ export default function App() {
       }
     }
 
-    // If this final bill was converted from an Advance Order, link the original order as delivered
+    // Ensure customer Aadhaar is masked before persisting
+    if (cleanInvoice.customerAadhaar) {
+      cleanInvoice.customerAadhaar = maskAadhaar(cleanInvoice.customerAadhaar);
+    }
+
+    // If this final bill was converted from an Advance Order, mark original order CONVERTED
+    // so it is excluded from FY Sales, GST Radar, CA Sales Register, Galla & Bakir Khata.
     let linkedConvertedOrder: Invoice | null = null;
     if (cleanInvoice.convertedFromOrderNo) {
       updatedBills = updatedBills.map((b) => {
         if (b.invoiceNumber === cleanInvoice.convertedFromOrderNo) {
           linkedConvertedOrder = {
             ...b,
+            status: 'CONVERTED',
             convertedToInvoiceNo: cleanInvoice.invoiceNumber,
             updatedAt: nowIso,
           };
@@ -921,62 +1337,106 @@ export default function App() {
       });
     }
 
-    // Apply Ready Stock deductions (Tagged -> SOLD, Bulk -> delta pieces & net weight)
+    // Apply Ready Stock deductions & edit restorations (Tagged -> SOLD/AVAILABLE, Bulk -> delta weight & pieces)
     const modifiedStockItems: StockItem[] = [];
     if (cleanInvoice.status !== 'CANCELLED') {
-      const nextUsedByStockId = new Map<string, { weight: number; pieces: number }>();
+      const nextUsedByStockId = new Map<
+        string,
+        { netWeight: number; grossWeight: number; pieces: number }
+      >();
       for (const item of cleanInvoice.items) {
         if (!item.stockId) continue;
-        const cur = nextUsedByStockId.get(item.stockId) || { weight: 0, pieces: 0 };
-        cur.weight = round3(cur.weight + (Number(item.netWeight) || 0));
+        const cur = nextUsedByStockId.get(item.stockId) || {
+          netWeight: 0,
+          grossWeight: 0,
+          pieces: 0,
+        };
+        cur.netWeight = round3(cur.netWeight + (Number(item.netWeight) || 0));
+        cur.grossWeight = round3(
+          cur.grossWeight + (Number(item.grossWeight) || Number(item.netWeight) || 0)
+        );
         cur.pieces += Math.max(1, Math.round(Number(item.stockPiecesDeducted) || 1));
         nextUsedByStockId.set(item.stockId, cur);
       }
 
-      const prevUsedByStockId = new Map<string, { weight: number; pieces: number }>();
+      const prevUsedByStockId = new Map<
+        string,
+        { netWeight: number; grossWeight: number; pieces: number }
+      >();
       if (prevSavedInvoice && prevSavedInvoice.status !== 'CANCELLED') {
         for (const item of prevSavedInvoice.items) {
           if (!item.stockId) continue;
-          const cur = prevUsedByStockId.get(item.stockId) || { weight: 0, pieces: 0 };
-          cur.weight = round3(cur.weight + (Number(item.netWeight) || 0));
+          const cur = prevUsedByStockId.get(item.stockId) || {
+            netWeight: 0,
+            grossWeight: 0,
+            pieces: 0,
+          };
+          cur.netWeight = round3(cur.netWeight + (Number(item.netWeight) || 0));
+          cur.grossWeight = round3(
+            cur.grossWeight + (Number(item.grossWeight) || Number(item.netWeight) || 0)
+          );
           cur.pieces += Math.max(1, Math.round(Number(item.stockPiecesDeducted) || 1));
           prevUsedByStockId.set(item.stockId, cur);
         }
       }
 
-      if (nextUsedByStockId.size > 0) {
+      if (nextUsedByStockId.size > 0 || prevUsedByStockId.size > 0) {
         const updatedStockList = stockItems.map((stock) => {
           const nextUsage = nextUsedByStockId.get(stock.id);
-          if (!nextUsage) return stock;
+          const prevUsage = prevUsedByStockId.get(stock.id);
+          if (!nextUsage && !prevUsage) return stock;
 
           if (stock.stockType === 'TAGGED') {
-            if (stock.status === 'SOLD' && stock.soldInvoiceNo === cleanInvoice.invoiceNumber) {
-              return stock;
+            if (nextUsage) {
+              if (stock.status === 'SOLD' && stock.soldInvoiceNo === cleanInvoice.invoiceNumber) {
+                return stock;
+              }
+              const soldStock: StockItem = {
+                ...stock,
+                status: 'SOLD',
+                soldInvoiceNo: cleanInvoice.invoiceNumber,
+                soldDate: cleanInvoice.date,
+                updatedAt: nowIso,
+              };
+              modifiedStockItems.push(soldStock);
+              return soldStock;
             }
-            const soldStock: StockItem = {
-              ...stock,
-              status: 'SOLD',
-              soldInvoiceNo: cleanInvoice.invoiceNumber,
-              soldDate: cleanInvoice.date,
-              updatedAt: nowIso,
-            };
-            modifiedStockItems.push(soldStock);
-            return soldStock;
-          }
-
-          // BULK pool deduction (delta vs previous saved invoice so re-saving doesn't double-deduct)
-          const prevUsage = prevUsedByStockId.get(stock.id) || { weight: 0, pieces: 0 };
-          const deltaWeight = round3(nextUsage.weight - prevUsage.weight);
-          const deltaPieces = nextUsage.pieces - prevUsage.pieces;
-          if (Math.abs(deltaWeight) < 0.0005 && deltaPieces === 0) {
+            // Item was unlinked/removed while editing an existing bill -> restore TAGGED piece
+            if (
+              prevUsage &&
+              stock.status === 'SOLD' &&
+              (stock.soldInvoiceNo === cleanInvoice.invoiceNumber ||
+                (originalNo && stock.soldInvoiceNo === originalNo))
+            ) {
+              const restoredTag: StockItem = {
+                ...stock,
+                status: 'AVAILABLE',
+                soldInvoiceNo: undefined,
+                soldDate: undefined,
+                updatedAt: nowIso,
+              };
+              modifiedStockItems.push(restoredTag);
+              return restoredTag;
+            }
             return stock;
           }
-          const nextNet = round3(Math.max(0, (Number(stock.netWeight) || 0) - deltaWeight));
+
+          // BULK pool delta (positive = deduct more, negative = restore removed/reduced weight & qty)
+          const deltaNet = round3((nextUsage?.netWeight || 0) - (prevUsage?.netWeight || 0));
+          const deltaGross = round3((nextUsage?.grossWeight || 0) - (prevUsage?.grossWeight || 0));
+          const deltaPieces = (nextUsage?.pieces || 0) - (prevUsage?.pieces || 0);
+          if (Math.abs(deltaNet) < 0.0005 && Math.abs(deltaGross) < 0.0005 && deltaPieces === 0) {
+            return stock;
+          }
+          const nextNet = round3(Math.max(0, (Number(stock.netWeight) || 0) - deltaNet));
+          const nextGross = round3(
+            Math.max(nextNet, (Number(stock.grossWeight) || Number(stock.netWeight) || 0) - deltaGross)
+          );
           const nextPieces = Math.max(0, (Number(stock.pieceCount) || 0) - deltaPieces);
           const updatedBulk: StockItem = {
             ...stock,
             netWeight: nextNet,
-            grossWeight: nextNet,
+            grossWeight: nextGross,
             pieceCount: nextPieces,
             updatedAt: nowIso,
           };
@@ -1003,6 +1463,7 @@ export default function App() {
     saveCustomers(updatedCustomers);
 
     // Keep the saved/updated invoice loaded on screen so the user can Preview/PDF/Print/WhatsApp immediately
+    saveDraftInvoice(null);
     setDraftInvoice(cleanInvoice);
     setEditingOriginalInvoiceNo(cleanInvoice.invoiceNumber);
 
@@ -1054,13 +1515,14 @@ export default function App() {
     setSavingBill(false);
   };
 
-  const handleConvertOrderToBill = (order: Invoice) => {
-    const today = new Date().toISOString().slice(0, 10);
+  const handleConvertOrderToBill = (
+    order: Invoice,
+    targetMode: 'CASH_MEMO' | 'TAX_INVOICE' = 'CASH_MEMO'
+  ) => {
+    const today = getTodayIST();
     const nowIso = new Date().toISOString();
-    const targetMode: Invoice['billMode'] =
-      settings.defaultBillMode === 'CASH_MEMO' ? 'CASH_MEMO' : 'TAX_INVOICE';
 
-    // Respect Conditional Rate Lock: if order was NOT rate-locked, apply today's prevailing showroom rate
+    // Respect Rate Lock: if order was NOT rate-locked, apply today's prevailing showroom rate
     const wasRateLocked = order.isRateLocked !== false && order.rateLocked !== false;
     const convertedItems: BillItem[] = order.items.map((item, idx) => {
       const effectiveRate = wasRateLocked
@@ -1101,7 +1563,11 @@ export default function App() {
     const advanceTotal = round2(
       carriedAdvances.reduce((sum, entry) => sum + (Number(entry.amount) || 0), 0)
     );
-    const oldExchange = calculateOldExchange(order.oldExchange);
+    const exchangeRows = normalizeOldExchangeItems(order);
+    const oldExchange =
+      exchangeRows.length > 0
+        ? aggregateOldExchangeItems(exchangeRows)
+        : calculateOldExchange(order.oldExchange);
     const totals = calculateInvoiceTotals(
       convertedItems,
       oldExchange,
@@ -1133,9 +1599,10 @@ export default function App() {
       customerAnniversary: order.customerAnniversary,
       items: convertedItems,
       oldExchange,
+      oldExchangeItems: exchangeRows,
       discount: Number(order.discount) || 0,
       paymentMode: 'Cash',
-      splitPayments: [{ id: 'split-1', mode: 'Cash', amount: 0 }],
+      splitPayments: [],
       amountPaid: advanceTotal,
       paymentHistory: carriedAdvances,
       ...totals,
@@ -1147,17 +1614,51 @@ export default function App() {
     setDraftInvoice(convertedDraft);
     setActiveTab('new-bill');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    const modeLabel = targetMode === 'TAX_INVOICE' ? 'Tax Invoice (GST 3%)' : 'Cash Memo (Non-GST)';
     showToast(
-      wasRateLocked
-        ? `Loaded Order ${order.invoiceNumber} with LOCKED rate & ₹${advanceTotal.toLocaleString('en-IN')} carried-forward advance.`
-        : `Order ${order.invoiceNumber} rate was NOT locked — today's prevailing showroom bullion rates applied with ₹${advanceTotal.toLocaleString('en-IN')} carried-forward advance!`,
-      wasRateLocked ? 'success' : 'info'
+      `Loaded Order ${order.invoiceNumber} into ${modeLabel} with ₹${advanceTotal.toLocaleString('en-IN')} carried-forward advance.`,
+      'success'
     );
+  };
+
+  const handleReopenOrder = async (order: Invoice) => {
+    const nowIso = new Date().toISOString();
+    const reopened: Invoice = {
+      ...order,
+      status: 'ACTIVE',
+      convertedToInvoiceNo: undefined,
+      updatedAt: nowIso,
+    };
+    const updatedBills = bills.map((b) =>
+      b.invoiceNumber === order.invoiceNumber ? reopened : b
+    );
+    const updatedCustomers = deriveCustomersFromBills(
+      updatedBills,
+      customers,
+      settings.shopPrefix
+    );
+    setBills(updatedBills);
+    saveBills(updatedBills);
+    setCustomers(updatedCustomers);
+    saveCustomers(updatedCustomers);
+
+    const targetUrl = (settings.gasWebAppUrl || getStoredGasUrl()).trim();
+    if (targetUrl) {
+      await postToGas(targetUrl, {
+        action: 'saveInvoice',
+        invoiceNo: reopened.invoiceNumber,
+        originalInvoiceNo: reopened.invoiceNumber,
+        invoice: reopened,
+        customers: updatedCustomers,
+      });
+    }
+    showToast(`Order ${order.invoiceNumber} re-opened and ready to convert again.`, 'info');
   };
 
   const handleEditBill = (invoice: Invoice) => {
     const cloned: Invoice = JSON.parse(JSON.stringify(invoice));
-    cloned.splitPayments = normalizeSplitPayments(cloned);
+    cloned.splitPayments = normalizeSplitPayments(cloned).filter((r) => (Number(r.amount) || 0) > 0);
+    cloned.oldExchangeItems = normalizeOldExchangeItems(cloned);
     setDraftInvoice(cloned);
     setEditingOriginalInvoiceNo(invoice.invoiceNumber);
     setActiveTab('new-bill');
@@ -1200,7 +1701,26 @@ export default function App() {
     setCustomers(updatedCustomers);
     saveCustomers(updatedCustomers);
 
-    // Restore any TAGGED stock items sold on this cancelled invoice back to AVAILABLE
+    // Restore BOTH TAGGED stock pieces (AVAILABLE) and BULK tray weights/quantities back to ReadyStock
+    const bulkRestoreByStockId = new Map<
+      string,
+      { netWeight: number; grossWeight: number; pieces: number }
+    >();
+    for (const item of target.items || []) {
+      if (!item.stockId) continue;
+      const cur = bulkRestoreByStockId.get(item.stockId) || {
+        netWeight: 0,
+        grossWeight: 0,
+        pieces: 0,
+      };
+      cur.netWeight = round3(cur.netWeight + (Number(item.netWeight) || 0));
+      cur.grossWeight = round3(
+        cur.grossWeight + (Number(item.grossWeight) || Number(item.netWeight) || 0)
+      );
+      cur.pieces += Math.max(1, Math.round(Number(item.stockPiecesDeducted) || 1));
+      bulkRestoreByStockId.set(item.stockId, cur);
+    }
+
     const restoredStockItems: StockItem[] = [];
     const nextStockList = stockItems.map((stock) => {
       if (stock.stockType === 'TAGGED' && stock.soldInvoiceNo === invoiceNumber) {
@@ -1213,6 +1733,28 @@ export default function App() {
         };
         restoredStockItems.push(restored);
         return restored;
+      }
+      if (stock.stockType === 'BULK') {
+        const bulkBack = bulkRestoreByStockId.get(stock.id);
+        if (bulkBack && (bulkBack.netWeight > 0 || bulkBack.grossWeight > 0 || bulkBack.pieces > 0)) {
+          const restoredNet = round3((Number(stock.netWeight) || 0) + bulkBack.netWeight);
+          const restoredGross = round3(
+            Math.max(
+              restoredNet,
+              (Number(stock.grossWeight) || Number(stock.netWeight) || 0) + bulkBack.grossWeight
+            )
+          );
+          const restoredPieces = Math.max(0, (Number(stock.pieceCount) || 0) + bulkBack.pieces);
+          const restoredBulk: StockItem = {
+            ...stock,
+            netWeight: restoredNet,
+            grossWeight: restoredGross,
+            pieceCount: restoredPieces,
+            updatedAt: nowIso,
+          };
+          restoredStockItems.push(restoredBulk);
+          return restoredBulk;
+        }
       }
       return stock;
     });
@@ -1243,7 +1785,7 @@ export default function App() {
     }
     showToast(
       restoredStockItems.length > 0
-        ? `Marked ${invoiceNumber} as CANCELLED & restored ${restoredStockItems.length} tagged stock piece(s) to Available.`
+        ? `Marked ${invoiceNumber} as CANCELLED & restored ${restoredStockItems.length} stock item(s) (Tagged & Bulk) to Ready Stock.`
         : `Marked invoice ${invoiceNumber} as CANCELLED (audit trail saved).`,
       'info'
     );
@@ -1576,7 +2118,7 @@ export default function App() {
   const handleOpenRateEditor = () => {
     const base24k =
       settings.defaultGold24kRate ||
-      Math.round((settings.defaultGold22kRate || 7250) / 0.916);
+      derive24kFrom22k(settings.defaultGold22kRate || 7250, settings.markup22kPct ?? 0);
     setRateDraft24k(String(base24k));
     setRateDraft22k(String(settings.defaultGold22kRate || 0));
     setRateDraft18k(String(settings.defaultGold18kRate || 0));
@@ -1584,7 +2126,60 @@ export default function App() {
     setRateDraft9k(String(settings.defaultGold9kRate || 0));
     setRateDraftSilver(String(settings.defaultSilverRate || 0));
     setRateDraftSilver925(String(settings.defaultSilver925Rate || 0));
+    setLiveRateNotice(null);
     setRateEditorOpen((prev) => !prev);
+  };
+
+  const handleFetchLiveInrRates = async () => {
+    setFetchingLiveRate(true);
+    setLiveRateNotice(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 7000);
+    try {
+      const response = await fetch('https://data-asg.goldprice.org/dbXRates/INR', {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = (await response.json()) as {
+        items?: Array<{ xauPrice?: number; xagPrice?: number }>;
+      };
+      const quote = Array.isArray(data?.items) ? data.items[0] : null;
+      const xauPerOz = Number(quote?.xauPrice) || 0;
+      const xagPerOz = Number(quote?.xagPrice) || 0;
+      if (xauPerOz <= 0) {
+        throw new Error('Missing INR gold quote');
+      }
+      const TROY_OZ_TO_GRAMS = 31.1034768;
+      const live24k = Math.round(xauPerOz / TROY_OZ_TO_GRAMS);
+      const liveSilver = xagPerOz > 0 ? Math.round(xagPerOz / TROY_OZ_TO_GRAMS) : 0;
+      const derived = calculateDerivedGoldRates(live24k, settings);
+
+      setRateDraft24k(String(live24k));
+      setRateDraft22k(String(derived.rate22k));
+      setRateDraft18k(String(derived.rate18k));
+      setRateDraft14k(String(derived.rate14k));
+      setRateDraft9k(String(derived.rate9k));
+      if (liveSilver > 0) {
+        setRateDraftSilver(String(liveSilver));
+        setRateDraftSilver925(String(Math.round(liveSilver * 1.22)));
+      }
+      setLiveRateNotice({
+        tone: 'success',
+        text: `Indicative INR spot fetched (24K ₹${live24k.toLocaleString('en-IN')}/gm${liveSilver > 0 ? ` · Silver ₹${liveSilver.toLocaleString('en-IN')}/gm` : ''}). Review & adjust for local Kolkata bullion rates before clicking Save.`,
+      });
+    } catch {
+      setLiveRateNotice({
+        tone: 'info',
+        text: 'Live market feed could not be reached (offline or blocked by network). Enter today’s local Kolkata 24K Gold & Silver rates manually below.',
+      });
+    } finally {
+      window.clearTimeout(timeoutId);
+      setFetchingLiveRate(false);
+    }
   };
 
   const handleRate24kChange = (raw: string) => {
@@ -1626,15 +2221,14 @@ export default function App() {
     }
 
     setSavingRate(true);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayIST();
     const nowIso = new Date().toISOString();
-    const derivedFallback = calculateDerivedGoldRates(
-      rate24k || Math.round(rate22k / 0.916),
-      settings
-    );
+    const computed24k =
+      rate24k || derive24kFrom22k(rate22k, settings.markup22kPct ?? 0);
+    const derivedFallback = calculateDerivedGoldRates(computed24k, settings);
     const nextSettings: ShopSettings = {
       ...settings,
-      defaultGold24kRate: rate24k || Math.round(rate22k / 0.916),
+      defaultGold24kRate: computed24k,
       defaultGold22kRate: rate22k,
       defaultGold18kRate: rate18k,
       defaultGold14kRate: rate14k || derivedFallback.rate14k,
@@ -2101,7 +2695,7 @@ export default function App() {
             mobile: mobileClean || prev.mobile,
             address: (incoming.address || '').trim() || prev.address,
             pan: (incoming.pan || '').trim().toUpperCase() || prev.pan,
-            aadhaar: (incoming.aadhaar || '').trim() || prev.aadhaar,
+            aadhaar: maskAadhaar(incoming.aadhaar) || maskAadhaar(prev.aadhaar),
             dob: (incoming.dob || '').trim() || prev.dob,
             anniversary: (incoming.anniversary || '').trim() || prev.anniversary,
           };
@@ -2109,6 +2703,7 @@ export default function App() {
           const newCid = generateCustomerId(mergedCustomers, settings.shopPrefix);
           mergedCustomers.push({
             ...incoming,
+            aadhaar: maskAadhaar(incoming.aadhaar),
             customerId: newCid,
             mobile: mobileClean || incoming.mobile,
           });
@@ -2165,12 +2760,22 @@ export default function App() {
   };
 
   const handleResetDraft = () => {
+    saveDraftInvoice(null);
     setEditingOriginalInvoiceNo(null);
-    setDraftInvoice(createFreshInvoice(bills, settings, currentUser?.fullName || 'Admin'));
+    const keepMode: Extract<BillMode, 'CASH_MEMO' | 'ORDER' | 'TAX_INVOICE'> =
+      draftInvoice.billMode === 'ORDER' ||
+      draftInvoice.billMode === 'TAX_INVOICE' ||
+      draftInvoice.billMode === 'CASH_MEMO'
+        ? draftInvoice.billMode
+        : 'CASH_MEMO';
+    setDraftInvoice(
+      createFreshInvoice(bills, settings, currentUser?.fullName || 'Admin', keepMode)
+    );
   };
 
   const handleClearAllData = () => {
     if (!isAdmin) return;
+    saveDraftInvoice(null);
     setBills([]);
     saveBills([]);
     setCustomers([]);
@@ -2221,15 +2826,35 @@ export default function App() {
         ref={navContainerRef}
         className="no-print md:sticky md:top-0 z-30 border-b-2 border-[#D4AF37]/80 bg-[#0B132B] text-white shadow-[0_12px_32px_-12px_rgba(11,19,43,0.45)]"
       >
-        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          {/* Zone 1: Single-line Serif Wordmark */}
-          <button
-            type="button"
-            onClick={() => navigateAndClose(() => setActiveTab('new-bill'))}
-            className="font-display truncate whitespace-nowrap shrink-0 text-left text-xl lg:text-2xl font-bold tracking-wide text-[#F5E6C4] max-w-[200px] xl:max-w-[240px] transition-colors hover:text-[#D4AF37]"
-          >
-            {settings.shopName}
-          </button>
+        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+          {/* Zone 1: ← Home Button + Shop Wordmark & Lokkhi Jhapi Brand Subtitle */}
+          <div className="flex min-w-0 items-center gap-2.5 shrink-0">
+            {activeTab !== 'home' && (
+              <button
+                type="button"
+                onClick={() => navigateAndClose(() => setActiveTab('home'))}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#D4AF37]/60 bg-[#121D3D] px-2.5 py-1.5 text-xs font-bold text-[#F5E6C4] transition-colors hover:border-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B132B]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Home</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => navigateAndClose(() => setActiveTab('home'))}
+              className="min-w-0 text-left transition-opacity hover:opacity-90"
+            >
+              <div className="font-display truncate whitespace-nowrap text-lg lg:text-2xl font-bold leading-tight tracking-wide text-[#F5E6C4] max-w-[170px] sm:max-w-[220px] xl:max-w-[250px]">
+                {settings.shopName}
+              </div>
+              <div
+                className="truncate whitespace-nowrap text-[10px] font-semibold tracking-wider text-[#D4AF37]/85"
+                style={{ fontFamily: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif" }}
+              >
+                লক্ষ্মী ঝাঁপি | Lokkhi Jhapi
+              </div>
+            </button>
+          </div>
 
           {/* Zone 2: 6 Clean, Spacious Grouped Dropdown Menus (Zero Horizontal Scrollbar) */}
           <nav
@@ -2385,182 +3010,230 @@ export default function App() {
             </div>
           </div>
 
-          {/* 24K Master Auto-Calculator + 6-Metal Daily Rate Editor Popover */}
+          {/* 24K Master Auto-Calculator + 6-Metal Daily Rate Editor (Centered scrollable modal on mobile, anchored popover on desktop) */}
           {rateEditorOpen && (
-            <div className="absolute left-4 right-4 sm:left-6 sm:right-auto top-full z-40 mt-2 w-auto sm:w-[580px] rounded-2xl border border-[#D4AF37]/80 bg-white p-4 sm:p-5 text-[#0B132B] shadow-2xl">
-              <div className="mb-3 flex items-center justify-between border-b border-[#E8DFD1] pb-2.5">
-                <div className="flex items-center gap-2">
-                  <TrendingUp className="h-4 w-4 text-[#B8860B]" />
-                  <div>
-                    <h3 className="font-display text-base font-bold text-[#0B132B]">
-                      Update Today&apos;s Bullion Rates (24K Master Auto-Calculator)
-                    </h3>
-                    <p className="text-[11px] text-[#6E6354]">
-                      Date: {new Date().toISOString().slice(0, 10)} · Enter 24K rate to auto-compute 22K / 18K / 14K / 9K with showroom alloy/loss markup %
+            <>
+              <div
+                aria-hidden="true"
+                onClick={() => setRateEditorOpen(false)}
+                className="fixed inset-0 z-40 bg-[#0B132B]/65 backdrop-blur-xs sm:hidden"
+              />
+              <div className="fixed inset-x-3 top-1/2 z-50 flex max-h-[90dvh] -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[#D4AF37]/80 bg-white text-[#0B132B] shadow-2xl sm:absolute sm:inset-x-auto sm:left-6 sm:top-full sm:mt-2 sm:max-h-[85vh] sm:w-[580px] sm:translate-y-0">
+                <div className="flex shrink-0 items-center justify-between border-b border-[#E8DFD1] px-4 py-3 sm:px-5 sm:py-3.5">
+                  <div className="flex items-center gap-2 pr-2">
+                    <TrendingUp className="h-4 w-4 shrink-0 text-[#B8860B]" />
+                    <div className="min-w-0">
+                      <h3 className="font-display text-base font-bold text-[#0B132B]">
+                        Update Today&apos;s Bullion Rates (24K Master Auto-Calculator)
+                      </h3>
+                      <p className="text-[11px] text-[#6E6354]">
+                        Date: {getTodayIST()} (IST) · Enter or fetch 24K rate to auto-compute 22K / 18K / 14K / 9K
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRateEditorOpen(false)}
+                    aria-label="Close daily rate editor"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#6E6354] hover:bg-[#FAF7F2]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleSaveDailyRate}
+                  className="flex-1 space-y-3.5 overflow-y-auto p-4 sm:p-5"
+                >
+                  {/* 1-Click Live INR Market Rate Fetch Bar */}
+                  <div className="flex flex-col gap-2 rounded-xl border border-[#E8DEC8] bg-[#FAF7F2] p-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#0B132B]">
+                        Live Indicative INR Spot Feed
+                      </div>
+                      <p className="text-[11px] text-[#6E6354]">
+                        Auto-fill 24K Gold &amp; Silver (₹/gm) and fine-tune for local Kolkata market
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleFetchLiveInrRates}
+                      disabled={fetchingLiveRate}
+                      className="btn-navy inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 px-3.5 text-xs font-bold disabled:opacity-60"
+                    >
+                      {fetchingLiveRate ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#D4AF37]" />
+                      ) : (
+                        <Globe className="h-3.5 w-3.5 text-[#D4AF37]" />
+                      )}
+                      {fetchingLiveRate ? 'Fetching INR Spot...' : 'Fetch Live INR Market Rate'}
+                    </button>
+                  </div>
+
+                  {liveRateNotice && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-[11px] font-medium ${
+                        liveRateNotice.tone === 'success'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : 'border-amber-200 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      {liveRateNotice.text}
+                    </div>
+                  )}
+
+                  {/* 24K Master Rate Input */}
+                  <div className="rounded-xl border border-[#D4AF37]/60 bg-[#FEF9EC] p-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+                      <div className="flex-1">
+                        <label className="mb-1 block text-xs font-bold text-[#785106]">
+                          24K Pure Gold Master Rate (₹/gm) — Auto-Computes All Karats
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          step="any"
+                          value={rateDraft24k}
+                          onChange={(e) => handleRate24kChange(e.target.value)}
+                          placeholder="e.g. 9850"
+                          className="h-10 w-full rounded-lg border border-[#D4AF37] bg-white px-3 font-mono text-base font-extrabold text-[#0B132B] tabular-nums focus:border-[#B8860B] focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRecalcFrom24k}
+                        className="btn-secondary inline-flex h-10 shrink-0 items-center justify-center px-3 text-xs font-bold"
+                      >
+                        Recalculate from 24K
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-[#6E6354]">
+                      Active Markups (editable in Settings): 22K = 91.6%+{settings.markup22kPct ?? 0}% · 18K = 75%+{settings.markup18kPct ?? 2}% · 14K = 58.5%+{settings.markup14kPct ?? 3}% · 9K = 37.5%+{settings.markup9kPct ?? 4}%. You can also manually override any rate below.
                     </p>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRateEditorOpen(false)}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#6E6354] hover:bg-[#FAF7F2]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
 
-              <form onSubmit={handleSaveDailyRate} className="space-y-3.5">
-                {/* 24K Master Rate Input */}
-                <div className="rounded-xl border border-[#D4AF37]/60 bg-[#FEF9EC] p-3">
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-                    <div className="flex-1">
-                      <label className="mb-1 block text-xs font-bold text-[#785106]">
-                        24K Pure Gold Master Rate (₹/gm) — Auto-Computes All Karats
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        22K Gold (₹/gm)
                       </label>
                       <input
                         type="number"
                         min="1"
                         step="any"
-                        value={rateDraft24k}
-                        onChange={(e) => handleRate24kChange(e.target.value)}
-                        placeholder="e.g. 9850"
-                        className="h-10 w-full rounded-lg border border-[#D4AF37] bg-white px-3 font-mono text-base font-extrabold text-[#0B132B] tabular-nums focus:border-[#B8860B] focus:outline-none"
+                        required
+                        value={rateDraft22k}
+                        onChange={(e) => setRateDraft22k(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#785106] tabular-nums focus:border-[#D4AF37] focus:outline-none"
                       />
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleRecalcFrom24k}
-                      className="btn-secondary inline-flex h-10 shrink-0 items-center px-3 text-xs font-bold"
-                    >
-                      Recalculate from 24K
-                    </button>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        18K Gold (₹/gm)
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="any"
+                        required
+                        value={rateDraft18k}
+                        onChange={(e) => setRateDraft18k(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        14K Gold (₹/gm)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        required
+                        value={rateDraft14k}
+                        onChange={(e) => setRateDraft14k(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        9K Gold (₹/gm)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        required
+                        value={rateDraft9k}
+                        onChange={(e) => setRateDraft9k(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        Silver Fine (₹/gm)
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="any"
+                        required
+                        value={rateDraftSilver}
+                        onChange={(e) => setRateDraftSilver(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-teal-800 tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
+                        Sterling 925 (₹/gm)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        required
+                        value={rateDraftSilver925}
+                        onChange={(e) => setRateDraftSilver925(e.target.value)}
+                        className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-slate-700 tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
                   </div>
-                  <p className="mt-1.5 text-[11px] text-[#6E6354]">
-                    Active Markups (editable in Settings): 22K = 91.6%+{settings.markup22kPct ?? 0}% · 18K = 75%+{settings.markup18kPct ?? 2}% · 14K = 58.5%+{settings.markup14kPct ?? 3}% · 9K = 37.5%+{settings.markup9kPct ?? 4}%. You can also manually override any rate below.
-                  </p>
-                </div>
 
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      22K Gold (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      step="any"
-                      required
-                      value={rateDraft22k}
-                      onChange={(e) => setRateDraft22k(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#785106] tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {canUseTab('ready-stock') ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRateEditorOpen(false);
+                          setActiveTab('rate-history');
+                        }}
+                        className="text-xs font-bold text-[#B8860B] hover:underline"
+                      >
+                        View Rate History →
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRateEditorOpen(false)}
+                        className="inline-flex h-10 items-center rounded-lg border border-[#E8DFD1] bg-white px-3 text-xs font-bold text-[#4A433B] hover:bg-[#FAF7F2]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingRate}
+                        className="btn-gold inline-flex h-10 items-center gap-1.5 rounded-lg px-4 text-xs font-bold disabled:opacity-60"
+                      >
+                        {savingRate ? 'Saving...' : 'Save & Log All Rates'}
+                      </button>
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      18K Gold (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      step="any"
-                      required
-                      value={rateDraft18k}
-                      onChange={(e) => setRateDraft18k(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      14K Gold (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      required
-                      value={rateDraft14k}
-                      onChange={(e) => setRateDraft14k(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      9K Gold (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      required
-                      value={rateDraft9k}
-                      onChange={(e) => setRateDraft9k(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      Silver Fine (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      step="any"
-                      required
-                      value={rateDraftSilver}
-                      onChange={(e) => setRateDraftSilver(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-teal-800 tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold text-[#4A433B]">
-                      Sterling 925 (₹/gm)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      required
-                      value={rateDraftSilver925}
-                      onChange={(e) => setRateDraftSilver925(e.target.value)}
-                      className="h-10 w-full rounded-lg border border-[#E8DFD1] px-2.5 font-mono text-sm font-bold text-slate-700 tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {canUseTab('ready-stock') ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRateEditorOpen(false);
-                        setActiveTab('rate-history');
-                      }}
-                      className="text-xs font-bold text-[#B8860B] hover:underline"
-                    >
-                      View Rate History →
-                    </button>
-                  ) : (
-                    <span />
-                  )}
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setRateEditorOpen(false)}
-                      className="inline-flex h-9 items-center rounded-lg border border-[#E8DFD1] bg-white px-3 text-xs font-bold text-[#4A433B] hover:bg-[#FAF7F2]"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={savingRate}
-                      className="btn-gold inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-bold disabled:opacity-60"
-                    >
-                      {savingRate ? 'Saving...' : 'Save & Log All Rates'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-            </div>
+                </form>
+              </div>
+            </>
           )}
         </div>
 
@@ -2582,6 +3255,12 @@ export default function App() {
             {/* Drawer Header */}
             <div className="flex items-center justify-between border-b border-[#D4AF37]/30 px-5 py-4">
               <div className="min-w-0">
+                <div
+                  className="text-[10px] font-semibold tracking-wider text-[#D4AF37]"
+                  style={{ fontFamily: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif" }}
+                >
+                  লক্ষ্মী ঝাঁপি | Lokkhi Jhapi
+                </div>
                 <div className="font-display truncate text-xl font-bold text-[#F5E6C4]">
                   {settings.shopName}
                 </div>
@@ -2602,6 +3281,19 @@ export default function App() {
 
             {/* Drawer Grouped Links (48px min height touch targets) */}
             <nav className="flex-1 space-y-5 overflow-y-auto px-4 py-5">
+              <button
+                type="button"
+                onClick={() => navigateAndClose(() => setActiveTab('home'))}
+                className={`flex min-h-[48px] w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-bold transition-colors ${
+                  activeTab === 'home'
+                    ? 'bg-gradient-to-r from-[#B8860B] to-[#D4AF37] text-white shadow-sm'
+                    : 'border border-[#D4AF37]/35 bg-[#121D3D] text-[#F5E6C4] hover:bg-[#1A2A56]'
+                }`}
+              >
+                <Home className="h-4 w-4 shrink-0" />
+                <span>Counter Home Hub</span>
+              </button>
+
               {navGroups.map((group) => (
                 <div key={group.id}>
                   <div className="mb-2 px-3 text-[11px] font-bold uppercase tracking-[0.14em] text-[#D4AF37]">
@@ -2665,6 +3357,36 @@ export default function App() {
 
       {/* Main Content (60-30-10 Generous Outer Whitespace + Mobile Sticky Counter Clearance) */}
       <main className="no-print mx-auto max-w-[1440px] px-5 py-6 pb-24 sm:px-8 sm:py-8 md:pb-10">
+        {activeTab === 'home' && (
+          <HomeHubTab
+            settings={settings}
+            userName={currentUser.fullName}
+            userRole={currentUser.role}
+            isAdmin={isAdmin}
+            canUseTab={canUseTab}
+            bills={bills}
+            stockItems={stockItems}
+            bondhokiLoans={bondhokiLoans}
+            schemes={schemes}
+            hasUnsavedDraft={hasUnsavedDraft && editingOriginalInvoiceNo === null}
+            draftInvoice={draftInvoice}
+            onStartBillMode={handleStartBillModeFromHome}
+            onViewOrders={handleOpenViewOrders}
+            onResumeDraft={() => setActiveTab('new-bill')}
+            onClearDraft={() => {
+              handleResetDraft();
+              showToast('Unsaved draft cleared.', 'info');
+            }}
+            onNavigateTab={(tab) => {
+              if (tab === 'saved-bills') {
+                handleOpenSavedBills();
+              } else {
+                setActiveTab(tab);
+              }
+            }}
+          />
+        )}
+
         {activeTab === 'new-bill' && canUseTab('new-bill') && (
           <NewBillTab
             draftInvoice={draftInvoice}
@@ -2677,6 +3399,7 @@ export default function App() {
             currentUserName={currentUser.fullName}
             canLogCashOutflow={canLogCashOutflow}
             onOpenCashOutflow={() => setCashOutflowModalOpen(true)}
+            hasUnsavedDraft={hasUnsavedDraft}
             onChangeDraft={setDraftInvoice}
             onSaveBill={handleSaveBill}
             onResetDraft={handleResetDraft}
@@ -2699,11 +3422,14 @@ export default function App() {
             bills={bills}
             settings={settings}
             isAdmin={isAdmin}
+            initialFilter={savedBillsFilter}
+            filterTrigger={savedBillsFilterTrigger}
             onEditBill={handleEditBill}
             onConvertOrderToBill={handleConvertOrderToBill}
+            onReopenOrder={handleReopenOrder}
             onReprintBill={(invoice, size) => setPrintPreview({ invoice, size })}
             onCancelBill={handleCancelBill}
-            onSwitchToNewBill={() => setActiveTab('new-bill')}
+            onStartBillMode={handleStartBillModeFromHome}
             onOpenPaymentLedger={(invoice) =>
               setPaymentLedgerTarget({ mode: 'saved', invoiceNumber: invoice.invoiceNumber })
             }
@@ -2826,6 +3552,9 @@ export default function App() {
             customers={customers}
             bondhokiLoans={bondhokiLoans}
             schemes={schemes}
+            stockItems={stockItems}
+            rateHistory={rateHistory}
+            karigorEntries={karigorEntries}
             cashOutflows={cashOutflows}
             users={users}
             settings={settings}

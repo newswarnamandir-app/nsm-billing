@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { FileDown, MessageCircle, Printer, Scissors, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { FileDown, Maximize2, MessageCircle, Minimize2, Printer, Scissors, X } from 'lucide-react';
 import { Invoice, PrintSize, ShopSettings } from '../types';
 import {
   buildWhatsAppSummaryText,
@@ -8,12 +8,20 @@ import {
   formatRs,
   getInvoiceCashReceivedTotal,
   getMetalDisplayLabel,
+  normalizeOldExchangeItems,
   normalizeSplitPayments,
   numberToIndianWords,
   round3,
 } from '../utils/calculations';
+import { buildMultiPagePdfFromElement } from '../utils/printHelper';
 
 export type InvoicePrintLanguage = 'en' | 'bn';
+
+const DEFAULT_INVOICE_TERMS_BN = [
+  'ডেলিভারির সময় কাউন্টারে গহনার বিশুদ্ধতা ও ওজন যাচাই করে নেবেন।',
+  'বিক্রিত গহনা শোরুমের বিনিময় নীতিমালা অনুযায়ী পরিবর্তনযোগ্য।',
+  'যেকোনো বিবাদ স্থানীয় বিচারব্যবস্থার অধীন।',
+];
 
 function openExternalLinkSafely(url: string): void {
   const anchor = document.createElement('a');
@@ -26,8 +34,8 @@ function openExternalLinkSafely(url: string): void {
 }
 
 /**
- * Triggers the browser's Pure Vector Print / Save-as-PDF engine cleanly.
- * Sets document.title temporarily so "Save as PDF" proposes the exact invoice filename.
+ * Triggers the browser's Pure Vector Print / Save-as-PDF engine synchronously inside the click gesture.
+ * Calling window.print() synchronously preserves user-activation on mobile browsers & iframes.
  */
 export function triggerVectorInvoicePrint(
   invoiceNumber: string,
@@ -39,37 +47,33 @@ export function triggerVectorInvoicePrint(
   const safeInv = (invoiceNumber || 'Invoice').replace(/[^a-zA-Z0-9_-]/g, '_');
   const layoutSuffix = size === 'A5' ? 'A4_Half' : 'A4_Full';
   document.title = `${safeInv}_${layoutSuffix}`;
+  document.body.classList.add('printing-invoice-active');
 
-  const restoreTitle = () => {
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     document.title = prevTitle;
-    window.removeEventListener('afterprint', restoreTitle);
+    document.body.classList.remove('printing-invoice-active');
+    window.removeEventListener('afterprint', cleanup);
   };
-  window.addEventListener('afterprint', restoreTitle);
+  window.addEventListener('afterprint', cleanup, { once: true });
 
   if (mode === 'pdf') {
     onNotify?.(
-      'Vector print dialog opened — choose "Save as PDF" at 100% scale for razor-sharp text & Bengali.',
+      'Print dialog opened — choose "Save as PDF" at 100% scale for crisp text & Bengali.',
       'info'
     );
   }
 
-  const ready =
-    typeof document !== 'undefined' && document.fonts?.ready
-      ? document.fonts.ready
-      : Promise.resolve();
+  try {
+    window.print();
+  } catch {
+    onNotify?.('Browser print dialog was blocked. Please use Save PDF instead.', 'error');
+  }
 
-  ready
-    .catch(() => undefined)
-    .finally(() => {
-      setTimeout(() => {
-        window.print();
-        // Fallback title restore in case afterprint doesn't fire in embedded preview
-        setTimeout(() => {
-          document.title = prevTitle;
-          window.removeEventListener('afterprint', restoreTitle);
-        }, 2500);
-      }, 120);
-    });
+  // Fallback cleanup in case afterprint does not fire in embedded preview
+  window.setTimeout(cleanup, 4000);
 }
 
 export async function shareInvoicePdfOnWhatsApp(params: {
@@ -131,6 +135,8 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
   showCutGuide = true,
 }) => {
   const isHalf = size === 'A5';
+  const isMultiItem = invoice.items.length > 4;
+  const useCompactHalf = isHalf && !isMultiItem;
   const isBn = printLang === 'bn';
   const isTaxInvoice = invoice.billMode === 'TAX_INVOICE';
   const isEstimate =
@@ -158,9 +164,9 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
   const serifFont = '"Cormorant Garamond", Georgia, "Times New Roman", serif';
   const sansFont = '"Plus Jakarta Sans", "Noto Sans Bengali", Arial, Helvetica, sans-serif';
   const bengaliFont = '"Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
-  const baseFontSize = isHalf ? '9.5px' : '11px';
-  const tableFontSize = isHalf ? '9.5px' : '10.2px';
-  const cellPad = isHalf ? '2.5px 3px' : '5px 5px';
+  const baseFontSize = useCompactHalf ? '9.5px' : '10.8px';
+  const tableFontSize = useCompactHalf ? '8.8px' : '9.6px';
+  const cellPad = useCompactHalf ? '2.5px 3px' : '4.5px 4px';
 
   const numFontStyle: React.CSSProperties = {
     fontFamily: sansFont,
@@ -168,54 +174,83 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
     whiteSpace: 'nowrap',
     wordSpacing: 'normal',
     letterSpacing: 'normal',
+    overflow: 'hidden',
   };
 
   const splitPayments = normalizeSplitPayments(invoice).filter((row) => row.amount > 0);
   const hasMultipleModes = splitPayments.length > 1;
+  const exchangeRows = normalizeOldExchangeItems(invoice);
+  const totalExchangeValue =
+    exchangeRows.length > 0
+      ? Math.round(exchangeRows.reduce((sum, r) => sum + (Number(r.exchangeValue) || 0), 0))
+      : Math.round(Number(invoice.oldExchange?.exchangeValue) || 0);
+  const totalExchangeGrossWt =
+    exchangeRows.length > 0
+      ? round3(exchangeRows.reduce((sum, r) => sum + (Number(r.grossWeight) || 0), 0))
+      : round3(Number(invoice.oldExchange?.grossWeight) || 0);
 
-  const customTermsLines = (settings.invoiceTerms || '')
+  const customTermsEn = (settings.invoiceTerms || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const termsToRender =
-    customTermsLines.length > 0
-      ? customTermsLines
+  const customTermsBn = (settings.invoiceTermsBn || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const termsToRender = isBn
+    ? customTermsBn.length > 0
+      ? customTermsBn
+      : DEFAULT_INVOICE_TERMS_BN
+    : customTermsEn.length > 0
+      ? customTermsEn
       : [
           'Purity and weight verified at counter at the time of delivery.',
           isTaxInvoice
             ? 'Goods once sold can be exchanged per showroom policy.'
-            : 'Non-GST Estimate / Bill of Supply for customer reference.',
+            : 'Non-GST Cash Memo / Estimate for customer reference.',
         ];
 
   const shopNameBn = (settings.shopNameBn || '').trim();
-  const visibleTerms = isHalf ? termsToRender.slice(0, 3) : termsToRender;
+  const visibleTerms = useCompactHalf ? termsToRender.slice(0, 3) : termsToRender;
 
   return (
-    <div style={{ width: '190mm', margin: '0 auto', backgroundColor: '#FFFFFF' }}>
+    <div
+      className="print-sheet-wrapper"
+      style={{ width: '190mm', maxWidth: '100%', margin: '0 auto', backgroundColor: '#FFFFFF' }}
+    >
       <div
         id={id}
         ref={sheetRef}
-        className={isHalf ? 'print-layout-a4-half' : 'print-layout-a4-full'}
+        className={
+          invoice.items.length > 10
+            ? isHalf
+              ? 'print-layout-a4-half print-multi-page'
+              : 'print-layout-a4-full print-multi-page'
+            : isHalf
+              ? 'print-layout-a4-half print-single-half'
+              : 'print-layout-a4-full'
+        }
         style={{
           position: 'relative',
-          width: '190mm',
-          ...(isHalf
+          width: '100%',
+          maxWidth: '190mm',
+          ...(useCompactHalf
             ? {
-                height: '136mm',
-                maxHeight: '138mm',
-                padding: '6mm 8mm',
+                minHeight: '126mm',
+                padding: '5.5mm 6.5mm',
               }
             : {
-                minHeight: '272mm',
-                padding: '10mm 12mm',
+                minHeight: isHalf ? '130mm' : '242mm',
+                padding: isHalf ? '5.5mm 6.5mm' : '8mm 9mm',
               }),
           boxSizing: 'border-box',
           backgroundColor: '#FFFFFF',
           color: '#0B132B',
           fontFamily: sansFont,
           fontSize: baseFontSize,
-          lineHeight: isHalf ? 1.28 : 1.42,
+          lineHeight: useCompactHalf ? 1.28 : 1.4,
           wordSpacing: 'normal',
           letterSpacing: 'normal',
           border: '1.5px solid #B8860B',
@@ -224,7 +259,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          overflow: isHalf ? 'hidden' : 'visible',
+          overflow: 'visible',
         }}
       >
         {/* Diagonal Red CANCELLED Stamp Overlay */}
@@ -307,6 +342,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                 />
               ) : (
                 <div
+                  className="print-monogram"
                   style={{
                     width: isHalf ? '34px' : '48px',
                     height: isHalf ? '34px' : '48px',
@@ -391,6 +427,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
               </div>
               <div>
                 <span
+                  className={isTaxInvoice ? 'print-dark-badge' : undefined}
                   style={{
                     display: 'inline-block',
                     backgroundColor: isTaxInvoice ? '#0B132B' : '#FEF9EC',
@@ -437,6 +474,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
 
           {/* 2-Column Customer & Invoice Metadata Strip */}
           <div
+            className="print-avoid-break"
             style={{
               display: 'flex',
               justifyContent: 'space-between',
@@ -521,7 +559,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                     ? `Delivery: ${formatDateDisplay(invoice.expectedDeliveryDate)} · `
                     : ''}
                   {invoice.isRateLocked === false
-                    ? `Rate NOT Locked (Adv < ${settings.minAdvanceLockPct ?? 50}% — Delivery Date Rate Applies)`
+                    ? `Rate NOT Locked (Adv < ${settings.minAdvanceLockPct ?? 60}% — Delivery Date Rate Applies)`
                     : invoice.rateLockOverride && invoice.rateLockedBy
                       ? `Rate Locked (Override: ${invoice.rateLockedBy})`
                       : 'Rate: Locked @ Booking Rate'}
@@ -535,49 +573,51 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
             </div>
           </div>
 
-          {/* Items Table (Fixed Proportional Columns — Zero Clipping) */}
+          {/* Items Table (Fixed Proportional Columns — Zero Horizontal Overflow & Repeating Headers) */}
           <div style={{ position: 'relative', marginBottom: isHalf ? '5px' : '11px' }}>
             <table
+              className="print-sheet-table"
               style={{
                 position: 'relative',
                 zIndex: 1,
                 width: '100%',
+                maxWidth: '100%',
                 borderCollapse: 'collapse',
                 tableLayout: 'fixed',
                 fontSize: tableFontSize,
                 border: '1px solid #E5D3B3',
               }}
             >
-              <thead>
+              <thead className="print-dark-header">
                 <tr style={{ backgroundColor: '#0B132B' }}>
-                  <th style={{ padding: cellPad, textAlign: 'left', fontWeight: 700, color: '#F5E6C4', width: '3.5%' }}>
+                  <th style={{ padding: cellPad, textAlign: 'left', fontWeight: 700, color: '#F5E6C4', width: '3%' }}>
                     #
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'left', fontWeight: 700, color: '#F5E6C4', width: '23.5%' }}>
-                    {isBn ? 'বিবরণ ও HUID' : isEstimate ? 'Ordered Item & Specs' : 'Item & HUID'}
+                  <th style={{ padding: cellPad, textAlign: 'left', fontWeight: 700, color: '#F5E6C4', width: '22%' }}>
+                    {isBn ? 'বিবরণ ও HUID' : isEstimate ? 'Ordered Item' : 'Item & HUID'}
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '9%' }}>
-                    {isEstimate ? 'Est. Gross' : 'Gross'}
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '8.5%' }}>
+                    {isEstimate ? 'Est. Gr.' : 'Gross'}
                   </th>
                   <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '7%' }}>
                     Stone
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#F5E6C4', width: '9%' }}>
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#F5E6C4', width: '8.5%' }}>
                     {isEstimate ? 'Est. Wt' : 'Net Wt'}
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '8.5%' }}>
-                    {isEstimate ? (invoice.isRateLocked === false ? 'Est. Rate' : 'Locked Rate') : 'Rate'}
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '9%' }}>
+                    {isEstimate ? (invoice.isRateLocked === false ? 'Est. Rate' : 'Lock Rate') : 'Rate'}
+                  </th>
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '10.5%' }}>
+                    Metal
                   </th>
                   <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '10%' }}>
-                    Metal Val
-                  </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '9.5%' }}>
                     Making
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '7%' }}>
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#FFFFFF', width: '7.5%' }}>
                     St/HM
                   </th>
-                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#F5E6C4', width: '13%' }}>
+                  <th style={{ padding: cellPad, textAlign: 'right', fontWeight: 700, color: '#F5E6C4', width: '14%' }}>
                     Total (Rs.)
                   </th>
                 </tr>
@@ -647,10 +687,12 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                           : '—'}
                       </td>
                       <td style={{ padding: cellPad, textAlign: 'right', ...numFontStyle, verticalAlign: 'top' }}>
-                        <span>{Math.round(Number(item.makingChargeAmount || 0)).toLocaleString('en-IN')}</span>
-                        <span style={{ fontSize: isHalf ? '7px' : '8px', color: '#6b7280', marginLeft: '2px' }}>
+                        <div style={{ lineHeight: 1.15 }}>
+                          {Math.round(Number(item.makingChargeAmount || 0)).toLocaleString('en-IN')}
+                        </div>
+                        <div style={{ fontSize: isHalf ? '6.8px' : '7.5px', color: '#6b7280', lineHeight: 1.1 }}>
                           ({item.makingChargeValue}{item.makingChargeUnit === '%' ? '%' : '/g'})
-                        </span>
+                        </div>
                       </td>
                       <td style={{ padding: cellPad, textAlign: 'right', ...numFontStyle, verticalAlign: 'top' }}>
                         {extraCharges > 0 ? Math.round(extraCharges).toLocaleString('en-IN') : '—'}
@@ -676,6 +718,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
 
           {/* Summary + Words + Custom Terms Grid */}
           <div
+            className="print-avoid-break"
             style={{
               display: 'flex',
               justifyContent: 'space-between',
@@ -722,7 +765,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                     fontWeight: 700,
                   }}
                 >
-                  Rate NOT Locked (Advance below required {settings.minAdvanceLockPct ?? 50}% — Prevailing Delivery Date Rate Applies).
+                  Rate NOT Locked (Advance below required {settings.minAdvanceLockPct ?? 60}% — Prevailing Delivery Date Rate Applies).
                 </div>
               )}
 
@@ -743,7 +786,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                 </div>
               )}
 
-              {invoice.oldExchange.exchangeValue > 0 && (
+              {totalExchangeValue > 0 && (
                 <div
                   style={{
                     backgroundColor: '#FEF9EC',
@@ -751,18 +794,33 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                     borderRadius: '4px',
                     padding: isHalf ? '3.5px 7px' : '6px 9px',
                     marginBottom: isHalf ? '4px' : '8px',
-                    fontSize: isHalf ? '8px' : '9.2px',
+                    fontSize: isHalf ? '7.8px' : '9px',
                     color: '#785106',
+                    fontFamily: isBn ? bengaliFont : sansFont,
                   }}
                 >
-                  <strong>Old Metal Exchange:</strong>{' '}
-                  {round3(Number(invoice.oldExchange.grossWeight) || 0).toFixed(3)}g @{' '}
-                  {invoice.oldExchange.purityPercent}% × Rs. {invoice.oldExchange.ratePerGm}/gm ={' '}
-                  <strong>{formatRs(invoice.oldExchange.exchangeValue)}</strong>
+                  <div style={{ fontWeight: 700, marginBottom: exchangeRows.length > 1 ? '2px' : 0 }}>
+                    {isBn ? 'পুরনো সোনা / রূপা বিনিময়:' : 'Old Gold & Silver Exchange:'}
+                  </div>
+                  {exchangeRows.length > 0 ? (
+                    exchangeRows.map((row, idx) => (
+                      <div key={row.id || idx} style={{ marginTop: idx > 0 ? '1px' : 0 }}>
+                        • <strong>{row.metalType}</strong>:{' '}
+                        {round3(Number(row.grossWeight) || 0).toFixed(3)}g @ {row.purityPercent}% × Rs.{' '}
+                        {row.ratePerGm}/gm = <strong>{formatRs(row.exchangeValue)}</strong>
+                      </div>
+                    ))
+                  ) : (
+                    <div>
+                      {round3(Number(invoice.oldExchange.grossWeight) || 0).toFixed(3)}g @{' '}
+                      {invoice.oldExchange.purityPercent}% × Rs. {invoice.oldExchange.ratePerGm}/gm ={' '}
+                      <strong>{formatRs(invoice.oldExchange.exchangeValue)}</strong>
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Custom Invoice Terms & Conditions */}
+              {/* Custom Invoice Terms & Conditions (English or Automatic Bengali) */}
               <div
                 style={{
                   border: '1px solid #E5D3B3',
@@ -771,7 +829,8 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                   padding: isHalf ? '4px 7px' : '7px 10px',
                   fontSize: isHalf ? '7.5px' : '8.8px',
                   color: '#4B5563',
-                  lineHeight: isHalf ? 1.3 : 1.45,
+                  lineHeight: isHalf ? 1.32 : 1.48,
+                  fontFamily: isBn ? bengaliFont : sansFont,
                 }}
               >
                 <div
@@ -873,10 +932,17 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                       </tr>
                     </>
                   )}
-                  {invoice.oldExchange.exchangeValue > 0 && (
+                  {totalExchangeValue > 0 && (
                     <tr>
-                      <td style={{ padding: '1.5px 4px 1.5px 0', color: '#B8860B', fontWeight: 700 }}>
-                        Less: Old Metal Exchange
+                      <td
+                        style={{
+                          padding: '1.5px 4px 1.5px 0',
+                          color: '#B8860B',
+                          fontWeight: 700,
+                          fontFamily: isBn ? bengaliFont : sansFont,
+                        }}
+                      >
+                        {isBn ? 'বাদ: পুরনো সোনা / রূপা বিনিময়' : 'Less: Old Gold / Silver Exchange'}
                       </td>
                       <td
                         style={{
@@ -887,7 +953,7 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                           ...numFontStyle,
                         }}
                       >
-                        -{formatRs(invoice.oldExchange.exchangeValue)}
+                        -{formatRs(totalExchangeValue)}
                       </td>
                     </tr>
                   )}
@@ -1031,9 +1097,9 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
           </div>
         </div>
 
-        {/* Signatures & Certificate Footer (Anchored cleanly at bottom) */}
-        <div style={{ marginTop: isHalf ? '8px' : '24px' }}>
-          {(invoice.oldExchange.exchangeValue > 0 || invoice.oldExchange.grossWeight > 0) && (
+        {/* Signatures & Certificate Footer (Anchored cleanly at bottom, never split across pages) */}
+        <div className="print-avoid-break" style={{ marginTop: useCompactHalf ? '8px' : '22px' }}>
+          {(totalExchangeValue > 0 || totalExchangeGrossWt > 0) && (
             <div
               style={{
                 border: '1px dashed #B8860B',
@@ -1047,11 +1113,30 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                 gap: '10px',
               }}
             >
-              <div style={{ width: '66%', fontSize: isHalf ? '7.2px' : '8.5px', color: '#5C5346', lineHeight: 1.35 }}>
-                <strong style={{ color: '#0B132B' }}>Old Gold / Metal Exchange Declaration:</strong>{' '}
-                I hereby declare that the exchanged old gold/silver ornament(s) weighing{' '}
-                <strong>{round3(Number(invoice.oldExchange.grossWeight) || 0).toFixed(3)}g</strong>{' '}
-                (credited <strong>{formatRs(invoice.oldExchange.exchangeValue)}</strong>) is my lawful personal property.
+              <div
+                style={{
+                  width: '66%',
+                  fontSize: isHalf ? '7.2px' : '8.5px',
+                  color: '#5C5346',
+                  lineHeight: 1.35,
+                  fontFamily: isBn ? bengaliFont : sansFont,
+                }}
+              >
+                {isBn ? (
+                  <>
+                    <strong style={{ color: '#0B132B' }}>পুরনো সোনা / রূপা বিনিময় ঘোষণা:</strong>{' '}
+                    আমি এতদ্বারা ঘোষণা করছি যে বিনিময়কৃত পুরনো গহনা (মোট ওজন{' '}
+                    <strong>{totalExchangeGrossWt.toFixed(3)}g</strong>, মূল্য{' '}
+                    <strong>{formatRs(totalExchangeValue)}</strong>) আমার সম্পূর্ণ বৈধ ব্যক্তিগত সম্পত্তি।
+                  </>
+                ) : (
+                  <>
+                    <strong style={{ color: '#0B132B' }}>Old Gold / Silver Exchange Declaration:</strong>{' '}
+                    I hereby declare that the exchanged old gold/silver ornament(s) weighing{' '}
+                    <strong>{totalExchangeGrossWt.toFixed(3)}g</strong>{' '}
+                    (credited <strong>{formatRs(totalExchangeValue)}</strong>) is my lawful personal property.
+                  </>
+                )}
               </div>
               <div style={{ textAlign: 'center', width: '30%' }}>
                 <div
@@ -1061,9 +1146,10 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
                     fontSize: isHalf ? '7.8px' : '9.2px',
                     fontWeight: 700,
                     color: '#785106',
+                    fontFamily: isBn ? bengaliFont : sansFont,
                   }}
                 >
-                  Old Gold Seller Signature
+                  {isBn ? 'বিনিময়কারীর স্বাক্ষর' : 'Old Metal Seller Signature'}
                 </div>
               </div>
             </div>
@@ -1130,9 +1216,10 @@ export const InvoiceSheet: React.FC<InvoiceSheetProps> = ({
         </div>
       </div>
 
-      {/* Subtle Cut Guide for A4 Half Page so shopkeeper can cut & reuse bottom half of A4 sheet */}
-      {isHalf && showCutGuide && (
+      {/* Subtle Cut Guide for single-half A4 invoice so shopkeeper can cut & reuse bottom half of A4 sheet */}
+      {useCompactHalf && showCutGuide && (
         <div
+          className="print-avoid-break"
           style={{
             marginTop: '3.5mm',
             display: 'flex',
@@ -1169,17 +1256,92 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
 }) => {
   const [size, setSize] = useState<PrintSize>(initialSize);
   const [printLang, setPrintLang] = useState<InvoicePrintLanguage>('en');
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [fitToScreen, setFitToScreen] = useState(true);
+  const [previewWidth, setPreviewWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024
+  );
+  const [sheetHeightPx, setSheetHeightPx] = useState<number>(600);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSize(initialSize);
   }, [initialSize, invoice?.invoiceNumber]);
 
+  useEffect(() => {
+    if (!invoice) return;
+    document.body.classList.add('invoice-preview-open');
+    return () => {
+      document.body.classList.remove('invoice-preview-open');
+      document.body.classList.remove('printing-invoice-active');
+    };
+  }, [invoice]);
+
+  useEffect(() => {
+    const container = viewportRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) {
+        setPreviewWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [invoice?.invoiceNumber]);
+
+  useEffect(() => {
+    const sheet = sheetRef.current;
+    if (!sheet || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) {
+        setSheetHeightPx(Math.ceil(entry.contentRect.height) + 48);
+      }
+    });
+    observer.observe(sheet);
+    return () => observer.disconnect();
+  }, [invoice?.invoiceNumber, size, printLang]);
+
   if (!invoice) return null;
 
   const isHalf = size === 'A5';
+  const isMultiItem = invoice.items.length > 4;
+  // 190mm at 96dpi ≈ 718px + 16px card padding = 734px
+  const naturalSheetWidthPx = 734;
+  const needsMobileScale = previewWidth < naturalSheetWidthPx + 16;
+  const previewScale =
+    fitToScreen && needsMobileScale
+      ? Math.max(0.36, Math.min(1, (previewWidth - 16) / naturalSheetWidthPx))
+      : 1;
 
-  const handleSaveVectorPdf = () => {
-    triggerVectorInvoicePrint(invoice.invoiceNumber, size, 'pdf', onNotify);
+  const handleSavePdfFile = async () => {
+    const el = sheetRef.current;
+    if (!el) {
+      triggerVectorInvoicePrint(invoice.invoiceNumber, size, 'pdf', onNotify);
+      return;
+    }
+    setDownloadingPdf(true);
+    try {
+      const pdf = await buildMultiPagePdfFromElement(el, {
+        format: 'a4',
+        scale: 2,
+        marginMm: 6,
+        targetElementId: 'invoice-preview-sheet',
+        rasterizeBengali: printLang === 'bn' || Boolean(settings.shopNameBn?.trim()),
+        stripBackgrounds: true,
+      });
+      const safeInv = (invoice.invoiceNumber || 'Invoice').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const layoutSuffix = size === 'A5' ? 'A4_Half' : 'A4_Full';
+      pdf.save(`${safeInv}_${layoutSuffix}.pdf`);
+      onNotify?.('Clean print-ready PDF downloaded (multi-page & background-stripped).', 'success');
+    } catch {
+      // Fallback to native vector browser Print-to-PDF
+      triggerVectorInvoicePrint(invoice.invoiceNumber, size, 'pdf', onNotify);
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   const handlePrintNow = () => {
@@ -1199,73 +1361,79 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
     <>
       {/* Full-Screen Vector Print Preview Modal */}
       <div className="no-print fixed inset-0 z-50 flex flex-col bg-[#0B132B]/85 backdrop-blur-xs">
-        {/* Modal Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#D4AF37]/40 bg-white px-4 py-3.5 shadow-xs sm:px-6">
-          <div className="flex flex-wrap items-center gap-3">
-            <div>
-              <h3 className="font-display text-lg font-bold text-[#0B132B]">
-                Vector Print &amp; PDF Preview · {invoice.invoiceNumber}
+        {/* Modal Toolbar (pinned close button on mobile + compact controls) */}
+        <div className="shrink-0 space-y-2.5 border-b border-[#D4AF37]/40 bg-white px-3.5 py-3 shadow-xs sm:px-6 sm:py-3.5">
+          {/* Top Row: Title + Always-Visible Close Button */}
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="font-display truncate text-base font-bold text-[#0B132B] sm:text-lg">
+                Print &amp; PDF Preview · {invoice.invoiceNumber}
               </h3>
-              <p className="text-[11px] text-[#6E6354]">
-                {isHalf
-                  ? 'Top Half of A4 (190mm × 136mm) · Print on normal A4 paper & cut bottom half for next bill'
-                  : 'Full A4 Certificate (190mm × 272mm) · Crisp vector text & native Bengali script'}
+              <p className="hidden text-[11px] text-[#6E6354] sm:block">
+                {isHalf && isMultiItem
+                  ? 'Multi-item bill auto-expanded so all rows & totals break cleanly across pages'
+                  : isHalf
+                    ? 'Top Half of A4 (190mm × 136mm) · Clean ink-saving print with zero background fills'
+                    : 'Full A4 Certificate (190mm × 272mm) · Clean multi-page breaks & crisp Bengali script'}
               </p>
             </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close preview"
+              className="btn-secondary inline-flex h-10 w-10 shrink-0 items-center justify-center"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
 
-            {/* Paper Layout Selector */}
-            <div className="flex items-center gap-1.5">
-              <span className="hidden text-[11px] font-bold uppercase tracking-wider text-[#6E6354] xl:inline">
-                Paper Layout:
-              </span>
+          {/* Controls Row: Paper Layout + Language + Mobile Fit Toggle + Action Buttons */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Paper Layout Selector */}
               <div className="flex items-center rounded-lg border border-[#D6C7B2] bg-[#FAF7F2] p-0.5">
                 <button
                   type="button"
                   onClick={() => setSize('A5')}
-                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-bold transition-colors ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-bold transition-colors ${
                     isHalf
                       ? 'bg-[#0B132B] text-[#F5E6C4] shadow-xs'
                       : 'text-[#5C5346] hover:text-[#0B132B]'
                   }`}
                 >
                   <Scissors className="h-3.5 w-3.5" />
-                  A4 Half Page (Top Half of A4)
+                  A4 Half
                 </button>
                 <button
                   type="button"
                   onClick={() => setSize('A4')}
-                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-bold transition-colors ${
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-bold transition-colors ${
                     !isHalf
                       ? 'bg-[#0B132B] text-[#F5E6C4] shadow-xs'
                       : 'text-[#5C5346] hover:text-[#0B132B]'
                   }`}
                 >
-                  A4 Full Page
+                  A4 Full
                 </button>
               </div>
-            </div>
 
-            {/* Language Switcher (English | বাংলা) */}
-            <div className="flex items-center gap-1.5">
-              <span className="hidden text-[11px] font-bold uppercase tracking-wider text-[#6E6354] xl:inline">
-                Language:
-              </span>
+              {/* Language Switcher (English | বাংলা) */}
               <div className="flex items-center rounded-lg border border-[#D6C7B2] bg-[#FAF7F2] p-0.5">
                 <button
                   type="button"
                   onClick={() => setPrintLang('en')}
-                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-bold transition-colors ${
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-bold transition-colors ${
                     printLang === 'en'
                       ? 'bg-[#0B132B] text-[#F5E6C4] shadow-xs'
                       : 'text-[#5C5346] hover:text-[#0B132B]'
                   }`}
                 >
-                  English
+                  EN
                 </button>
                 <button
                   type="button"
                   onClick={() => setPrintLang('bn')}
-                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-bold transition-colors ${
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-bold transition-colors ${
                     printLang === 'bn'
                       ? 'bg-[#0B132B] text-[#F5E6C4] shadow-xs'
                       : 'text-[#5C5346] hover:text-[#0B132B]'
@@ -1274,66 +1442,103 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
                   বাংলা
                 </button>
               </div>
+
+              {/* Mobile Fit-to-Width vs 100% Zoom Toggle */}
+              {needsMobileScale && (
+                <button
+                  type="button"
+                  onClick={() => setFitToScreen((prev) => !prev)}
+                  className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border border-[#D6C7B2] bg-[#FAF7F2] px-2.5 text-[11px] font-bold text-[#0B132B]"
+                >
+                  {fitToScreen ? (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5 text-[#B8860B]" />
+                      100% Zoom
+                    </>
+                  ) : (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5 text-[#B8860B]" />
+                      Fit Screen
+                    </>
+                  )}
+                </button>
+              )}
             </div>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSaveVectorPdf}
-              className="btn-gold inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold"
-            >
-              <FileDown className="h-4 w-4" />
-              Save as PDF
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSavePdfFile}
+                disabled={downloadingPdf}
+                className="btn-gold inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3.5 py-1.5 text-xs font-bold disabled:opacity-60"
+              >
+                <FileDown className="h-4 w-4" />
+                {downloadingPdf ? 'Preparing PDF...' : 'Save PDF'}
+              </button>
 
-            <button
-              type="button"
-              onClick={handlePrintNow}
-              className="btn-navy inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold"
-            >
-              <Printer className="h-4 w-4 text-[#D4AF37]" />
-              Print Now
-            </button>
+              <button
+                type="button"
+                onClick={handlePrintNow}
+                className="btn-navy inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap px-3.5 py-1.5 text-xs font-bold"
+              >
+                <Printer className="h-4 w-4 text-[#D4AF37]" />
+                Print
+              </button>
 
-            <button
-              type="button"
-              onClick={handleShareWhatsApp}
-              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
-            >
-              <MessageCircle className="h-4 w-4" />
-              WhatsApp Summary
-            </button>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close preview"
-              className="btn-secondary ml-1 inline-flex h-10 w-10 items-center justify-center"
-            >
-              <X className="h-5 w-5" />
-            </button>
+              <button
+                type="button"
+                onClick={handleShareWhatsApp}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
+              >
+                <MessageCircle className="h-4 w-4" />
+                WhatsApp
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Preview Canvas */}
-        <div className="flex-1 overflow-auto p-4 sm:p-8">
-          <div className="mx-auto w-fit rounded-md bg-white p-2 shadow-2xl">
-            <InvoiceSheet
-              id="invoice-print-area"
-              invoice={invoice}
-              settings={settings}
-              size={size}
-              printLang={printLang}
-            />
+        {/* Preview Canvas (auto-scales to fit mobile screens cleanly with zero horizontal overflow) */}
+        <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto p-2 sm:p-8">
+          <div
+            className="mx-auto"
+            style={
+              previewScale < 1
+                ? {
+                    width: `${Math.round(naturalSheetWidthPx * previewScale)}px`,
+                    height: `${Math.round(sheetHeightPx * previewScale)}px`,
+                  }
+                : { width: 'fit-content' }
+            }
+          >
+            <div
+              className="rounded-md bg-white p-2 shadow-2xl"
+              style={
+                previewScale < 1
+                  ? {
+                      width: `${naturalSheetWidthPx}px`,
+                      transform: `scale(${previewScale})`,
+                      transformOrigin: 'top left',
+                    }
+                  : { width: 'fit-content' }
+              }
+            >
+              <InvoiceSheet
+                id="invoice-preview-sheet"
+                sheetRef={sheetRef}
+                invoice={invoice}
+                settings={settings}
+                size={size}
+                printLang={printLang}
+              />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Pure Vector Print-Only Output (Printed at 100% vector crispness via @media print) */}
+      {/* Pure Vector Print-Only Output (Unique #invoice-print-area printed cleanly on 1 white page) */}
       <div className="print-only-root hidden">
         <InvoiceSheet
-          id="invoice-print-fallback"
+          id="invoice-print-area"
           invoice={invoice}
           settings={settings}
           size={size}

@@ -13,14 +13,19 @@ import {
   getBillModeLabel,
   getDefaultRateForCategory,
   getMetalDisplayLabel,
+  getTodayIST,
+  isAdvanceOrderInvoice,
+  isConvertedOrderInvoice,
   isOpeningDueInvoice,
+  isRevenueCountingBill,
   normalizePaymentHistory,
   round2,
   round3,
+  sanitizeSpreadsheetCell,
 } from './calculations';
 
 function escapeCsvCell(val: string | number | undefined | null): string {
-  const str = String(val ?? '');
+  const str = sanitizeSpreadsheetCell(val);
   if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -45,7 +50,7 @@ export function exportRowsToCsvWithBom(
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${filenamePrefix}_${new Date().toISOString().slice(0, 10)}.csv`;
+  link.download = `${filenamePrefix}_${getTodayIST()}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -57,7 +62,8 @@ function escapeHtml(text: string | number | undefined | null): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const REPORT_PURE_HEX_CSS = `
@@ -260,7 +266,7 @@ export async function exportSummaryReportPdf(params: {
       }
     }
 
-    pdf.save(`${filenamePrefix}_${new Date().toISOString().slice(0, 10)}.pdf`);
+    pdf.save(`${filenamePrefix}_${getTodayIST()}.pdf`);
   } finally {
     document.body.removeChild(host);
   }
@@ -299,7 +305,7 @@ function buildXmlWorksheet(
         const val =
           cellType === 'Number' && Number.isFinite(Number(cell.value))
             ? String(Number(cell.value))
-            : escapeXml(cell.value);
+            : escapeXml(sanitizeSpreadsheetCell(cell.value));
         return `<Cell${styleAttr}><Data ss:Type="${cellType}">${val}</Data></Cell>`;
       })
       .join('');
@@ -376,9 +382,9 @@ export function exportCaTaxLedgerExcel(params: {
 
   const shopMeta = `${settings.shopName}${settings.gstin ? ` | GSTIN: ${settings.gstin}` : ' | Non-GST Mode'} | Period: ${periodLabel}`;
 
-  // --- SECTION 1: SALES REGISTER (Excludes CANCELLED & OPENING_DUE) ---
+  // --- SECTION 1: SALES REGISTER (Excludes CANCELLED, CONVERTED, ORDER, ESTIMATE & OPENING_DUE) ---
   const salesBills = bills
-    .filter((b) => b.status !== 'CANCELLED' && !isOpeningDueInvoice(b) && matchesDate(b.date))
+    .filter((b) => isRevenueCountingBill(b) && matchesDate(b.date))
     .sort((a, b) => (a.date || '').localeCompare(b.date || '') || a.invoiceNumber.localeCompare(b.invoiceNumber));
 
   let sumMetalVal = 0;
@@ -491,7 +497,9 @@ export function exportCaTaxLedgerExcel(params: {
   };
 
   for (const bill of bills) {
-    if (bill.status === 'CANCELLED') continue;
+    if (bill.status === 'CANCELLED' || isConvertedOrderInvoice(bill) || isAdvanceOrderInvoice(bill)) {
+      continue;
+    }
     const isOpening = isOpeningDueInvoice(bill);
     const history = normalizePaymentHistory(bill);
     for (const entry of history) {
@@ -942,7 +950,7 @@ export function exportCaTaxLedgerExcel(params: {
   const link = document.createElement('a');
   link.href = url;
   const safeShop = (settings.shopPrefix || 'Shop').replace(/[^a-zA-Z0-9_-]/g, '');
-  link.download = `${safeShop}_CA_Tax_Ledger_${new Date().toISOString().slice(0, 10)}.xls`;
+  link.download = `${safeShop}_CA_Tax_Ledger_${getTodayIST()}.xls`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

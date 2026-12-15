@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import type { jsPDF } from 'jspdf';
 import {
   AlertTriangle,
   Ban,
@@ -32,11 +31,12 @@ import {
   formatRs,
   generateNextSchemeNo,
   getSchemePaidSummary,
+  getTodayIST,
   round2,
   sanitizeIndianMobile,
 } from '../utils/calculations';
-import { rasterizeBengaliNodesInClone } from '../utils/bengaliCanvas';
 import { exportRowsToCsvWithBom, exportSummaryReportPdf } from '../utils/exportUtils';
+import { buildMultiPagePdfFromElement, printElementInPlace } from '../utils/printHelper';
 
 interface SwarnaSanchayTabProps {
   schemes: SwarnaSanchayScheme[];
@@ -52,8 +52,8 @@ interface SwarnaSanchayTabProps {
 const PURE_HEX_SCHEME_CSS = `
   * {
     box-sizing: border-box;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+    -webkit-print-color-adjust: economy;
+    print-color-adjust: economy;
   }
   html, body {
     margin: 0;
@@ -71,6 +71,18 @@ const PURE_HEX_SCHEME_CSS = `
   table {
     border-collapse: collapse;
     width: 100%;
+    table-layout: fixed;
+  }
+  th, td {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 `;
 
@@ -86,7 +98,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   onSaveScheme,
   onNotify,
 }) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getTodayIST();
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<
@@ -197,7 +209,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   }, [schemes, search, statusFilter]);
 
   const openEnrollModal = () => {
-    const nowDate = new Date().toISOString().slice(0, 10);
+    const nowDate = getTodayIST();
     setSchemeNo(generateNextSchemeNo(schemes));
     setStartDate(nowDate);
     setCustomerMobile('');
@@ -279,7 +291,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   const openInstallmentModal = (scheme: SwarnaSanchayScheme) => {
     const summary = getSchemePaidSummary(scheme);
     setPayingScheme(scheme);
-    setInstDate(new Date().toISOString().slice(0, 10));
+    setInstDate(getTodayIST());
     setInstMode('Cash');
     setInstNote(`Month ${summary.paidCount + 1} Installment`);
   };
@@ -321,7 +333,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
     const updatedScheme: SwarnaSanchayScheme = {
       ...scheme,
       status: 'REDEEMED',
-      redeemedDate: new Date().toISOString().slice(0, 10),
+      redeemedDate: getTodayIST(),
       updatedAt: new Date().toISOString(),
     };
     await onSaveScheme(updatedScheme);
@@ -332,7 +344,7 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   const openPrematureClosureModal = (scheme: SwarnaSanchayScheme) => {
     const sum = getSchemePaidSummary(scheme);
     setClosingScheme(scheme);
-    setClosureDate(new Date().toISOString().slice(0, 10));
+    setClosureDate(getTodayIST());
     setClosureBonusInput('0');
     setClosureNote(
       sum.paidCount < 6
@@ -375,52 +387,15 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   const buildCardPdf = async (): Promise<jsPDF> => {
     const el = cardRef.current;
     if (!el) throw new Error('Scheme passbook card not ready.');
-
-    if (typeof document !== 'undefined' && document.fonts?.ready) {
-      try {
-        await document.fonts.ready;
-      } catch {
-        // continue
-      }
-    }
-
-    const canvas = await html2canvas(el, {
+    return buildMultiPagePdfFromElement(el, {
+      format: 'a5',
       scale: 2.2,
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false,
-      onclone: (clonedDoc) => {
-        clonedDoc.querySelectorAll('style, link[rel="stylesheet"]').forEach((n) => n.remove());
-        const styleEl = clonedDoc.createElement('style');
-        styleEl.textContent = PURE_HEX_SCHEME_CSS;
-        clonedDoc.head.appendChild(styleEl);
-
-        const target = clonedDoc.getElementById('scheme-card-print-area');
-        if (target) {
-          clonedDoc.body.style.backgroundColor = '#ffffff';
-          clonedDoc.body.style.color = '#111827';
-          target.style.boxShadow = 'none';
-          rasterizeBengaliNodesInClone(target);
-        }
-      },
+      marginMm: 5,
+      extraCss: PURE_HEX_SCHEME_CSS,
+      targetElementId: 'scheme-card-print-area',
+      rasterizeBengali: true,
+      stripBackgrounds: true,
     });
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.98);
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a5' });
-    const pageW = pdf.internal.pageSize.getWidth();
-    const pageH = pdf.internal.pageSize.getHeight();
-    const margin = 2;
-    const maxW = pageW - margin * 2;
-    const maxH = pageH - margin * 2;
-    let drawW = maxW;
-    let drawH = (canvas.height * drawW) / canvas.width;
-    if (drawH > maxH) {
-      drawH = maxH;
-      drawW = (canvas.width * drawH) / canvas.height;
-    }
-    pdf.addImage(imgData, 'JPEG', (pageW - drawW) / 2, margin, drawW, drawH);
-    return pdf;
   };
 
   const handleDownloadCardPdf = async () => {
@@ -438,44 +413,12 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
   const handlePrintCard = () => {
     const el = cardRef.current;
     if (!el || !cardScheme) return;
-    const win = window.open('', '_blank', 'width=760,height=920');
-    if (!win) {
-      window.print();
-      return;
-    }
-    win.document.open();
-    win.document.write(`<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>Swarna Sanchay - ${cardScheme.schemeNo}</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Noto+Sans+Bengali:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <style>
-      @page { size: A5 portrait; margin: 5mm; }
-      ${PURE_HEX_SCHEME_CSS}
-      #scheme-card-print-area {
-        width: 100% !important;
-        max-width: 100% !important;
-        padding: 7mm !important;
-        border: 2px solid #B8860B !important;
-      }
-    </style>
-  </head>
-  <body>
-    ${el.outerHTML}
-    <script>
-      window.onload = function() {
-        var ready = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
-        ready.then(function() {
-          setTimeout(function() { window.focus(); window.print(); }, 250);
-        });
-      };
-    </script>
-  </body>
-</html>`);
-    win.document.close();
+    printElementInPlace(el, {
+      title: `Swarna_Sanchay_${cardScheme.schemeNo}`,
+      pageSize: 'A5',
+      marginMm: 5,
+      extraCss: PURE_HEX_SCHEME_CSS,
+    });
   };
 
   const handleExportCsv = () => {
@@ -1134,9 +1077,9 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
       {payingScheme && (() => {
         const sum = getSchemePaidSummary(payingScheme);
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-4 backdrop-blur-xs">
-            <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
-              <div className="flex items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-3 sm:p-4 backdrop-blur-xs">
+            <div className="flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
+              <div className="flex shrink-0 items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
                 <div>
                   <h3 className="font-display text-lg font-bold text-[#F5E6C4]">
                     Record Month {sum.paidCount + 1} Installment
@@ -1148,13 +1091,13 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setPayingScheme(null)}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
                 >
                   <X className="h-5 w-5" />
                 </button>
               </div>
 
-              <form onSubmit={handleRecordInstallment} className="space-y-4 p-5">
+              <form onSubmit={handleRecordInstallment} className="flex-1 space-y-4 overflow-y-auto p-5">
                 <div className="rounded-xl border border-[#D4AF37]/60 bg-[#FEF9EC] p-3.5 text-center">
                   <div className="text-xs font-semibold text-[#5C5346]">Installment Amount</div>
                   <div className="mt-1 font-mono text-2xl font-extrabold text-[#785106] tabular-nums">
@@ -1240,9 +1183,9 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
             : Math.max(0, round2(Number(closureBonusInput) || 0));
           const redeemableVal = round2(sum.totalPaidAmount + bonusVal);
           return (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-4 backdrop-blur-xs">
-              <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-red-300 bg-white shadow-2xl">
-                <div className="flex items-center justify-between border-b border-red-200 bg-[#0B132B] px-5 py-4 text-white">
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-3 sm:p-4 backdrop-blur-xs">
+              <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-red-300 bg-white shadow-2xl">
+                <div className="flex shrink-0 items-center justify-between border-b border-red-200 bg-[#0B132B] px-5 py-4 text-white">
                   <div>
                     <h3 className="font-display text-lg font-bold text-[#F5E6C4]">
                       Premature Closure / Foreclose Scheme
@@ -1254,13 +1197,13 @@ export const SwarnaSanchayTab: React.FC<SwarnaSanchayTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setClosingScheme(null)}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10"
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10"
                   >
                     <X className="h-5 w-5" />
                   </button>
                 </div>
 
-                <form onSubmit={handleConfirmPrematureClosure} className="space-y-4 p-5">
+                <form onSubmit={handleConfirmPrematureClosure} className="flex-1 space-y-4 overflow-y-auto p-5">
                   {isUnderSixMonths ? (
                     <div className="flex items-start gap-2.5 rounded-xl border border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />

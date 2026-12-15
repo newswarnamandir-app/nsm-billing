@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import type { jsPDF } from 'jspdf';
 import {
   Camera,
   CheckCircle2,
@@ -29,15 +28,20 @@ import {
   buildBondhokiWhatsAppUrl,
   calculateBondhokiInterest,
   formatDateDisplay,
+  formatDateIST,
   formatINR,
   formatRs,
   generateNextTicketNo,
+  getTodayIST,
+  maskAadhaar,
+  maskKycId,
   round2,
   round3,
   sanitizeIndianMobile,
 } from '../utils/calculations';
 import { exportRowsToCsvWithBom, exportSummaryReportPdf } from '../utils/exportUtils';
 import { compressImageFileToBase64, estimateBase64Kb } from '../utils/imageCompression';
+import { buildMultiPagePdfFromElement, printElementInPlace } from '../utils/printHelper';
 
 interface BondhokiTabProps {
   loans: BondhokiLoan[];
@@ -53,8 +57,8 @@ interface BondhokiTabProps {
 const PURE_HEX_BONDHOKI_CSS = `
   * {
     box-sizing: border-box;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+    -webkit-print-color-adjust: economy;
+    print-color-adjust: economy;
   }
   html, body {
     margin: 0;
@@ -66,6 +70,18 @@ const PURE_HEX_BONDHOKI_CSS = `
   table {
     border-collapse: collapse;
     width: 100%;
+    table-layout: fixed;
+  }
+  th, td {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 `;
 
@@ -76,7 +92,7 @@ function addMonthsIso(isoDate: string, months: number): string {
   const d = new Date(`${isoDate}T00:00:00`);
   if (Number.isNaN(d.getTime())) return isoDate;
   d.setMonth(d.getMonth() + months);
-  return d.toISOString().slice(0, 10);
+  return formatDateIST(d);
 }
 
 export const BondhokiTab: React.FC<BondhokiTabProps> = ({
@@ -89,7 +105,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
   onSaveLoan,
   onNotify,
 }) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getTodayIST();
   const defaultInterestStr = String(settings.defaultBondhokiInterestRate ?? 2);
 
   const [search, setSearch] = useState('');
@@ -202,7 +218,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
   }, [loans, search, statusFilter]);
 
   const openNewLoanModal = () => {
-    const nowDate = new Date().toISOString().slice(0, 10);
+    const nowDate = getTodayIST();
     setTicketNo(generateNextTicketNo(loans));
     setLoanDate(nowDate);
     setDueDate(addMonthsIso(nowDate, 6));
@@ -231,7 +247,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
         if (!customerName.trim()) setCustomerName(match.name);
         if (!customerAddress.trim() && match.address) setCustomerAddress(match.address);
         if (!kycId.trim()) {
-          if (match.aadhaar) setKycId(`Aadhaar: ${match.aadhaar}`);
+          if (match.aadhaar) setKycId(`Aadhaar: ${maskAadhaar(match.aadhaar)}`);
           else if (match.pan) setKycId(`PAN: ${match.pan}`);
         }
       }
@@ -291,7 +307,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
       customerName: customerName.trim(),
       customerMobile: customerMobile.trim(),
       customerAddress: customerAddress.trim(),
-      kycId: kycId.trim(),
+      kycId: maskKycId(kycId.trim()),
       itemPhotoBase64: itemPhotoBase64 || undefined,
       itemDescription: itemDescription.trim(),
       metal,
@@ -318,7 +334,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
     const calc = calculateBondhokiInterest(loan);
     const pendingInterest = Math.max(0, round2(calc.accruedInterest - (Number(loan.interestPaid) || 0)));
     setPayingLoan(loan);
-    setPayDate(new Date().toISOString().slice(0, 10));
+    setPayDate(getTodayIST());
     setPayInterest(pendingInterest > 0 ? String(pendingInterest) : '');
     setPayPrincipal('');
     setPayMode('Cash');
@@ -377,7 +393,7 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
 
   const openReleaseModal = (loan: BondhokiLoan) => {
     setReleasingLoan(loan);
-    setReleaseDate(new Date().toISOString().slice(0, 10));
+    setReleaseDate(getTodayIST());
     setReleaseMode('Cash');
     setReleaseNote('Final Settlement & Gold Released');
   };
@@ -429,48 +445,14 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
     const el = printAreaRef.current;
     if (!el) throw new Error('Receipt layout not ready.');
 
-    const canvas = await html2canvas(el, {
-      scale: 2,
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false,
-      onclone: (clonedDoc) => {
-        clonedDoc.querySelectorAll('style, link[rel="stylesheet"]').forEach((n) => n.remove());
-        const styleEl = clonedDoc.createElement('style');
-        styleEl.textContent = PURE_HEX_BONDHOKI_CSS;
-        clonedDoc.head.appendChild(styleEl);
-
-        const target = clonedDoc.getElementById('bondhoki-print-area');
-        if (target) {
-          clonedDoc.body.style.backgroundColor = '#ffffff';
-          clonedDoc.body.style.color = '#111827';
-          target.style.boxShadow = 'none';
-        }
-      },
-    });
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.98);
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
+    return buildMultiPagePdfFromElement(el, {
       format: printSize === 'A5' ? 'a5' : 'a4',
+      scale: 2,
+      marginMm: 6,
+      extraCss: PURE_HEX_BONDHOKI_CSS,
+      targetElementId: 'bondhoki-print-area',
+      stripBackgrounds: true,
     });
-
-    const pageW = pdf.internal.pageSize.getWidth();
-    const pageH = pdf.internal.pageSize.getHeight();
-    const margin = 2;
-    const maxW = pageW - margin * 2;
-    const maxH = pageH - margin * 2;
-
-    let drawW = maxW;
-    let drawH = (canvas.height * drawW) / canvas.width;
-    if (drawH > maxH) {
-      drawH = maxH;
-      drawW = (canvas.width * drawH) / canvas.height;
-    }
-    pdf.addImage(imgData, 'JPEG', (pageW - drawW) / 2, margin, drawW, drawH);
-    return pdf;
   };
 
   const handleDownloadParchiPdf = async () => {
@@ -491,42 +473,12 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
   const handlePrintParchi = () => {
     const el = printAreaRef.current;
     if (!el || !previewLoan) return;
-    const win = window.open('', '_blank', 'width=900,height=1000');
-    if (!win) {
-      window.print();
-      return;
-    }
-    const isA5 = printSize === 'A5';
-    const pageRule = isA5
-      ? '@page { size: A5 portrait; margin: 6mm; }'
-      : '@page { size: A4 portrait; margin: 10mm; }';
-    win.document.open();
-    win.document.write(`<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>${previewLoan.ticketNo} - Bondhoki Parchi</title>
-    <style>
-      ${pageRule}
-      ${PURE_HEX_BONDHOKI_CSS}
-      #bondhoki-print-area {
-        width: 100% !important;
-        max-width: 100% !important;
-        padding: ${isA5 ? '4mm' : '6mm'} !important;
-        border: 1px solid #d1d5db !important;
-      }
-    </style>
-  </head>
-  <body>
-    ${el.outerHTML}
-    <script>
-      window.onload = function() {
-        setTimeout(function() { window.focus(); window.print(); }, 250);
-      };
-    </script>
-  </body>
-</html>`);
-    win.document.close();
+    printElementInPlace(el, {
+      title: `${previewLoan.ticketNo}_Bondhoki_Parchi`,
+      pageSize: printSize === 'A5' ? 'A5' : 'A4',
+      marginMm: printSize === 'A5' ? 6 : 8,
+      extraCss: PURE_HEX_BONDHOKI_CSS,
+    });
   };
 
   const handleShareParchiWhatsApp = async () => {
@@ -1055,9 +1007,13 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
                   <input
                     type="text"
                     required
-                    placeholder="e.g., Aadhaar 4829-1920-3812 or PAN ABCDE1234F"
+                    placeholder="e.g., Aadhaar XXXX-XXXX-3812 or PAN ABCDE1234F"
                     value={kycId}
                     onChange={(e) => setKycId(e.target.value)}
+                    onBlur={(e) => {
+                      const masked = maskKycId(e.target.value);
+                      if (masked !== kycId) setKycId(masked);
+                    }}
                     className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs font-semibold text-slate-900 focus:border-amber-600 focus:outline-none"
                   />
                 </div>
@@ -1258,9 +1214,9 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
           round2(calc.accruedInterest - (Number(payingLoan.interestPaid) || 0))
         );
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-4 backdrop-blur-xs">
-            <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
-              <div className="flex items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-3 sm:p-4 backdrop-blur-xs">
+            <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
+              <div className="flex shrink-0 items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
                 <div>
                   <h3 className="font-display text-lg font-bold text-[#F5E6C4]">
                     Record Interest / Part-Principal Payment
@@ -1272,13 +1228,13 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setPayingLoan(null)}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
                 >
                   <X className="h-5 w-5" />
                 </button>
               </div>
 
-              <form onSubmit={handleRecordLoanPayment} className="space-y-4 p-5">
+              <form onSubmit={handleRecordLoanPayment} className="flex-1 space-y-4 overflow-y-auto p-5">
                 <div className="grid grid-cols-3 gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] p-3 text-center">
                   <div>
                     <div className="text-[11px] font-semibold text-[#6E6354]">Rem. Principal</div>
@@ -1436,9 +1392,9 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
           round2(calc.accruedInterest - (Number(releasingLoan.interestPaid) || 0))
         );
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-4 backdrop-blur-xs">
-            <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
-              <div className="flex items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/75 p-3 sm:p-4 backdrop-blur-xs">
+            <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[#D4AF37]/60 bg-white shadow-2xl">
+              <div className="flex shrink-0 items-center justify-between border-b border-[#D4AF37]/40 bg-[#0B132B] px-5 py-4 text-white">
                 <div>
                   <h3 className="font-display text-lg font-bold text-[#F5E6C4]">
                     Close Pledge &amp; Release Gold
@@ -1450,13 +1406,13 @@ export const BondhokiTab: React.FC<BondhokiTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setReleasingLoan(null)}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#F5E6C4]/80 hover:bg-white/10 hover:text-white"
                 >
                   <X className="h-5 w-5" />
                 </button>
               </div>
 
-              <form onSubmit={handleConfirmRelease} className="space-y-4 p-5">
+              <form onSubmit={handleConfirmRelease} className="flex-1 space-y-4 overflow-y-auto p-5">
                 <div className="space-y-2 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] p-4 text-sm">
                   <div className="flex justify-between">
                     <span className="text-slate-600">Original Principal Lent</span>

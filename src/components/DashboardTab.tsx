@@ -51,8 +51,12 @@ import {
   getDefaultRateForCategory,
   getMetalDisplayLabel,
   getSchemePaidSummary,
+  getTodayIST,
+  isAdvanceOrderInvoice,
+  isConvertedOrderInvoice,
   isGoldCategory,
   isOpeningDueInvoice,
+  isRevenueCountingBill,
   isSilverCategory,
   normalizePaymentHistory,
   round2,
@@ -127,15 +131,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onDeleteCashOutflow,
   onOpenSettings,
 }) => {
-  const now = new Date();
-  const todayIso = now.toISOString().slice(0, 10);
+  const todayIso = getTodayIST();
   const [gallaDate, setGallaDate] = useState<string>(todayIso);
   const [selectedYear, setSelectedYear] = useState<string>('ALL');
   const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
   const [exportingPdf, setExportingPdf] = useState(false);
 
   const availableYears = useMemo(() => {
-    const years = new Set<string>([String(now.getFullYear())]);
+    const years = new Set<string>([todayIso.slice(0, 4)]);
     for (const b of bills) {
       if (b.date && b.date.length >= 4) years.add(b.date.slice(0, 4));
     }
@@ -143,7 +146,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       if (l.loanDate && l.loanDate.length >= 4) years.add(l.loanDate.slice(0, 4));
     }
     return Array.from(years).sort((a, b) => b.localeCompare(a));
-  }, [bills, bondhokiLoans]);
+  }, [bills, bondhokiLoans, todayIso]);
 
   // Daily Galla (Cashbox) accurately reconciles exact Net Cash in Drawer vs UPI / Bank Transfer / Card
   // Formula: (Opening Cash + Cash Sales + Cash Due Recovered + Cash Scheme Installments + Cash Bondhoki Repaid)
@@ -168,8 +171,19 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     let schemeTotal = 0;
     let schemeTxnCount = 0;
 
+    const billsByNo = new Map<string, Invoice>();
+    for (const b of bills) {
+      billsByNo.set(b.invoiceNumber, b);
+    }
+
     for (const bill of bills) {
-      if (bill.status === 'CANCELLED') continue;
+      if (
+        bill.status === 'CANCELLED' ||
+        isConvertedOrderInvoice(bill) ||
+        isAdvanceOrderInvoice(bill)
+      ) {
+        continue;
+      }
       const isOpening = isOpeningDueInvoice(bill);
       const history = normalizePaymentHistory(bill);
       for (const entry of history) {
@@ -178,8 +192,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         if (entry.date !== gallaDate) continue;
         const amt = Number(entry.amount) || 0;
         if (amt <= 0) continue;
-        addToGallaBucket(buckets, entry.mode, amt);
-        if (entry.mode === 'Cash') {
+        const entryMode: PaymentMode = entry.mode || 'Cash';
+        addToGallaBucket(buckets, entryMode, amt);
+        if (entryMode === 'Cash') {
           if (!isOpening && isInitialEntry) {
             cashSales = round2(cashSales + amt);
           } else {
@@ -203,8 +218,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         if (entry.date !== gallaDate) continue;
         const amt = round2((Number(entry.interestPaid) || 0) + (Number(entry.principalPaid) || 0));
         if (amt <= 0) continue;
-        addToGallaBucket(buckets, entry.mode, amt);
-        if (entry.mode === 'Cash') {
+        const entryMode: PaymentMode = entry.mode || 'Cash';
+        addToGallaBucket(buckets, entryMode, amt);
+        if (entryMode === 'Cash') {
           cashBondhokiCollected = round2(cashBondhokiCollected + amt);
         }
         bondhokiTotal = round2(bondhokiTotal + amt);
@@ -217,8 +233,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         if (!inst.paid || inst.paidDate !== gallaDate) continue;
         const amt = Number(inst.amount) || 0;
         if (amt <= 0) continue;
-        addToGallaBucket(buckets, inst.mode, amt);
-        if (inst.mode === 'Cash' || !inst.mode) {
+        const instMode: PaymentMode = inst.mode || 'Cash';
+        addToGallaBucket(buckets, instMode, amt);
+        if (instMode === 'Cash') {
           cashSchemeInstallments = round2(cashSchemeInstallments + amt);
         }
         schemeTotal = round2(schemeTotal + amt);
@@ -230,6 +247,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       .filter((e) => e.date === gallaDate)
       .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
+    // Track remaining same-day excluded cash inflow per cancelled/order bill so same-day refunds
+    // do not double-deduct cash that was already excluded from today's Galla inflows.
+    const sameDayRefundOffsetRemaining = new Map<string, number>();
+
     for (const exp of dayOutflows) {
       if (exp.paymentMode !== 'Cash') continue;
       const amt = Math.max(0, Number(exp.amount) || 0);
@@ -238,7 +259,26 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       } else if (exp.category === 'OWNER_DRAWING') {
         cashOwnerDrawings = round2(cashOwnerDrawings + amt);
       } else if (exp.category === 'ORDER_REFUND') {
-        cashOrderRefunds = round2(cashOrderRefunds + amt);
+        let deductibleRefund = amt;
+        if (exp.referenceNo) {
+          const refBill = billsByNo.get(exp.referenceNo);
+          if (refBill && (refBill.status === 'CANCELLED' || isAdvanceOrderInvoice(refBill))) {
+            if (!sameDayRefundOffsetRemaining.has(refBill.invoiceNumber)) {
+              const sameDayCashOnRef = normalizePaymentHistory(refBill)
+                .filter((p) => p.date === gallaDate && (p.mode || 'Cash') === 'Cash')
+                .reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+              sameDayRefundOffsetRemaining.set(refBill.invoiceNumber, round2(sameDayCashOnRef));
+            }
+            const offsetAvail = sameDayRefundOffsetRemaining.get(refBill.invoiceNumber) || 0;
+            const absorbed = Math.min(deductibleRefund, offsetAvail);
+            deductibleRefund = round2(deductibleRefund - absorbed);
+            sameDayRefundOffsetRemaining.set(
+              refBill.invoiceNumber,
+              round2(offsetAvail - absorbed)
+            );
+          }
+        }
+        cashOrderRefunds = round2(cashOrderRefunds + deductibleRefund);
       }
     }
 
@@ -350,18 +390,21 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     return true;
   };
 
-  // Strictly exclude CANCELLED and Purono Khata OPENING_DUE from New Sales Revenue & GST Turnover
+  // Strictly exclude CANCELLED, CONVERTED, ORDER/ESTIMATE, and Purono Khata OPENING_DUE from Sales Revenue & GST Turnover
   const filteredBills = useMemo(
-    () =>
-      bills.filter(
-        (b) => b.status !== 'CANCELLED' && !isOpeningDueInvoice(b) && matchesDateFilter(b.date)
-      ),
+    () => bills.filter((b) => isRevenueCountingBill(b) && matchesDateFilter(b.date)),
     [bills, selectedYear, selectedMonth]
   );
 
-  // Active receivables (including Purono Khata opening dues) for Bakir Khata KPI
+  // Active receivables (finalized sales + Purono Khata opening balances; excludes CANCELLED, CONVERTED, ORDER/ESTIMATE)
   const activeReceivableBills = useMemo(
-    () => bills.filter((b) => b.status !== 'CANCELLED'),
+    () =>
+      bills.filter(
+        (b) =>
+          b.status !== 'CANCELLED' &&
+          !isConvertedOrderInvoice(b) &&
+          !isAdvanceOrderInvoice(b)
+      ),
     [bills]
   );
 
@@ -390,7 +433,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     let fySalesTurnover = 0;
     let fyBillCount = 0;
     for (const b of bills) {
-      if (b.status === 'CANCELLED' || isOpeningDueInvoice(b)) continue;
+      if (!isRevenueCountingBill(b)) continue;
       if (b.date && b.date >= fy.startIso && b.date <= fy.endIso) {
         fySalesTurnover += Number(b.grandTotal) || 0;
         fyBillCount += 1;
@@ -650,7 +693,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       ['Section', 'Metric', 'Value'],
       [
         ['Daily Galla', `Date`, gallaDate],
-        ['Daily Galla', 'Cash in Drawer (Rs.)', dailyGalla.cash.toFixed(2)],
+        ['Daily Galla', 'Opening Cash Float (Rs.)', dailyGalla.openingCash.toFixed(2)],
+        ['Daily Galla', 'Total Cash Inflows (Rs.)', dailyGalla.totalCashInflow.toFixed(2)],
+        ['Daily Galla', 'Total Cash Outflows (Rs.)', dailyGalla.totalCashOutflow.toFixed(2)],
+        ['Daily Galla', 'Net Cash in Drawer (Rs.)', dailyGalla.netCashInDrawer.toFixed(2)],
         ['Daily Galla', 'UPI Collections (Rs.)', dailyGalla.upi.toFixed(2)],
         ['Daily Galla', 'Bank Transfer Collections (Rs.)', dailyGalla.bank.toFixed(2)],
         ['Daily Galla', 'Card Collections (Rs.)', dailyGalla.card.toFixed(2)],
@@ -683,14 +729,17 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         subtitle: `${periodLabel} | Galla Date: ${formatDateDisplay(gallaDate)}`,
         settings,
         kpis: [
-          { label: 'Galla Cash', value: formatRs(dailyGalla.cash) },
+          { label: 'Net Cash in Drawer', value: formatRs(dailyGalla.netCashInDrawer) },
           { label: 'Galla UPI/Bank', value: formatRs(dailyGalla.digitalTotal) },
           { label: 'Total Revenue', value: formatRs(salesMetrics.totalRevenue) },
           { label: 'Bakir Khata Dues', value: formatRs(salesMetrics.totalPendingDues) },
         ],
         headers: ['Category', 'Business Metric', 'Measured Value'],
         rows: [
-          ['Daily Galla', `Cash in Drawer (${formatDateDisplay(gallaDate)})`, formatRs(dailyGalla.cash)],
+          ['Daily Galla', `Opening Cash Float`, formatRs(dailyGalla.openingCash)],
+          ['Daily Galla', `Cash Inflows (Sales + Dues + Schemes + Bondhoki)`, formatRs(dailyGalla.totalCashInflow)],
+          ['Daily Galla', `Cash Outflows (Loans + Expenses + Drawings + Refunds)`, formatRs(dailyGalla.totalCashOutflow)],
+          ['Daily Galla', `Net Cash in Drawer (${formatDateDisplay(gallaDate)})`, formatRs(dailyGalla.netCashInDrawer)],
           ['Daily Galla', 'UPI Collections', formatRs(dailyGalla.upi)],
           ['Daily Galla', 'Bank Transfer Collections', formatRs(dailyGalla.bank)],
           ['Daily Galla', 'Card Collections', formatRs(dailyGalla.card)],

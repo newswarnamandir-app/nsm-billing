@@ -11,6 +11,7 @@ import { Invoice, PaymentHistoryEntry, PaymentMode, ShopSettings } from '../type
 import {
   formatDateDisplay,
   formatINR,
+  getTodayIST,
   normalizePaymentHistory,
   round2,
   sumPaymentHistory,
@@ -43,7 +44,7 @@ export const PaymentLedgerModal: React.FC<PaymentLedgerModalProps> = ({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const [newDate, setNewDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [newDate, setNewDate] = useState(() => getTodayIST());
   const [newAmount, setNewAmount] = useState('');
   const [newMode, setNewMode] = useState<PaymentMode>('Cash');
   const [newNote, setNewNote] = useState('');
@@ -112,7 +113,7 @@ export const PaymentLedgerModal: React.FC<PaymentLedgerModalProps> = ({
 
     const newEntry: PaymentHistoryEntry = {
       id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      date: newDate || new Date().toISOString().slice(0, 10),
+      date: newDate || getTodayIST(),
       amount: parsedAmt,
       mode: newMode,
       note: newNote.trim() || (invoice.billMode === 'ESTIMATE' ? 'Advance / Installment' : 'Due Payment'),

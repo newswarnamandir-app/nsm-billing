@@ -32,8 +32,8 @@
   /* 60-30-10 Luxury Retail Surface */
   .luxury-card {
     background-color: #FFFFFF;
-    border: 1px solid #E8DFD1;
-    box-shadow: 0 10px 28px -12px rgba(11, 19, 43, 0.08);
+    border: 1px solid #E8DEC8;
+    box-shadow: 0 12px 30px -14px rgba(11, 19, 43, 0.09), 0 2px 6px -2px rgba(184, 134, 11, 0.05);
   }
 
   /* 10% Prestige & Primary Action Accent: Satin 22K Gold Gradient */
@@ -119,68 +119,198 @@
 
 /* ============================================================================
    RAZOR-SHARP PURE VECTOR PRINT & PDF ENGINE (@media print)
-   Supports A4 Half Page (Top Half of A4) & A4 Full Page with Crisp Bengali
+   - Forces pure white #FFFFFF page with height:auto/min-height:0 (no dark 2nd page on mobile Chrome)
+   - Strips ALL fixed/sticky headers, drawers, modal backdrops, UI controls & background colors
+   - Renders ONLY #invoice-print-area (or active #app-print-stage) with crisp single-page fit
    ============================================================================ */
 @page {
   size: A4 portrait;
-  margin: 8mm;
+  margin: 6mm;
 }
 
 @media print {
+  *,
+  *::before,
+  *::after {
+    box-shadow: none !important;
+    text-shadow: none !important;
+    box-sizing: border-box !important;
+  }
+
   html,
-  body {
-    background: #ffffff !important;
+  body,
+  #root,
+  .min-h-screen {
+    background: #FFFFFF !important;
+    background-color: #FFFFFF !important;
+    background-image: none !important;
     color: #0B132B !important;
     margin: 0 !important;
     padding: 0 !important;
     width: 100% !important;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: economy !important;
+    print-color-adjust: economy !important;
   }
 
+  /* Strip ALL fixed/sticky headers, drawers, modal backdrops, interactive controls & overlays */
+  header,
+  nav,
+  aside,
+  footer,
+  button,
+  select,
+  input,
+  textarea,
+  [role="status"],
+  [role="dialog"],
+  .fixed,
+  .sticky,
   .no-print {
     display: none !important;
   }
 
-  .print-only-root {
+  /* When printing via dynamic #app-print-stage, hide the entire React #root cleanly */
+  body.printing-stage-active > *:not(#app-print-stage) {
+    display: none !important;
+  }
+
+  /* When printing an invoice from PrintPreviewModal (via Print button or Ctrl+P), hide the app main workspace */
+  body.invoice-preview-open main,
+  body.printing-invoice-active main {
+    display: none !important;
+  }
+
+  .print-only-root,
+  .print-only-root.hidden {
     display: block !important;
+    visibility: visible !important;
     position: static !important;
     width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
     margin: 0 !important;
     padding: 0 !important;
-    box-shadow: none !important;
-    background: #ffffff !important;
+    background: #FFFFFF !important;
+    background-color: #FFFFFF !important;
+    overflow: visible !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
   }
 
+  /* Strip ALL tinted/solid background fills on printed sheets for crisp ink-saving white paper */
+  .print-only-root *,
   #invoice-print-area,
   #invoice-print-area *,
-  #invoice-print-fallback,
-  #invoice-print-fallback * {
+  #payment-statement-print-area,
+  #payment-statement-print-area *,
+  #bondhoki-print-area,
+  #bondhoki-print-area *,
+  #scheme-card-print-area,
+  #scheme-card-print-area * {
+    background: transparent !important;
+    background-color: transparent !important;
+    background-image: none !important;
+    box-shadow: none !important;
     word-spacing: normal !important;
     letter-spacing: normal !important;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
   }
 
-  #invoice-print-area.print-layout-a4-half,
-  #invoice-print-fallback.print-layout-a4-half {
-    width: 190mm !important;
-    max-width: 190mm !important;
-    height: 136mm !important;
-    max-height: 138mm !important;
+  /* Preserve crisp dark ink & borders on elements that had dark navy fills on screen */
+  .print-dark-header,
+  .print-dark-header tr {
+    background: #FFFFFF !important;
+    border-top: 1.5px solid #0B132B !important;
+    border-bottom: 1.5px solid #0B132B !important;
+  }
+
+  .print-dark-header th {
+    color: #0B132B !important;
+    border-bottom: 1.5px solid #0B132B !important;
+  }
+
+  .print-dark-badge,
+  .print-monogram {
+    background: #FFFFFF !important;
+    color: #0B132B !important;
+    border: 1.5px solid #0B132B !important;
+  }
+
+  .print-sheet-wrapper {
+    width: 100% !important;
+    max-width: 194mm !important;
+    height: auto !important;
+    min-height: 0 !important;
     margin: 0 auto !important;
-    box-shadow: none !important;
-    overflow: hidden !important;
+    padding: 0 !important;
+    background: #FFFFFF !important;
     page-break-after: avoid !important;
-    break-inside: avoid !important;
+    break-after: avoid !important;
   }
 
-  #invoice-print-area.print-layout-a4-full,
-  #invoice-print-fallback.print-layout-a4-full {
-    width: 190mm !important;
-    max-width: 190mm !important;
-    min-height: 272mm !important;
+  /* Render #invoice-print-area cleanly on 1 crisp white page without trailing blank 2nd page */
+  #invoice-print-area {
+    display: block !important;
+    width: 100% !important;
+    max-width: 194mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
     margin: 0 auto !important;
-    box-shadow: none !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+    background-color: #FFFFFF !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  /* Only allow multi-page overflow when a bill genuinely has very many line items */
+  #invoice-print-area.print-multi-page {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
+  /* Table column overflow protection & clean row pagination */
+  .print-only-root table,
+  .print-sheet-table {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: fixed !important;
+    border-collapse: collapse !important;
+  }
+
+  .print-only-root thead,
+  .print-sheet-table thead {
+    display: table-header-group !important;
+  }
+
+  .print-only-root tfoot,
+  .print-sheet-table tfoot {
+    display: table-footer-group !important;
+  }
+
+  .print-only-root tr,
+  .print-sheet-table tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-only-root th,
+  .print-only-root td,
+  .print-sheet-table th,
+  .print-sheet-table td {
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
 }

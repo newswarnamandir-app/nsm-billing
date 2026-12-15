@@ -16,14 +16,22 @@ import {
   calculateOldExchange,
   calculateSchemeEconomics,
   convertStoneToGrams,
+  formatDateIST,
+  getTodayIST,
+  isAdvanceOrderInvoice,
+  isConvertedOrderInvoice,
   isOpeningDueInvoice,
+  isRevenueCountingBill,
+  maskAadhaar,
   recalculateItem,
   round2,
   round3,
   sanitizeIndianMobile,
+  sanitizeSpreadsheetCell,
 } from './calculations';
 
-const SETTINGS_KEY = 'jewel_settings_v1';
+const SETTINGS_KEY = 'lj_shop_settings';
+const LEGACY_SETTINGS_KEY = 'jewel_settings_v1';
 const BILLS_KEY = 'jewel_bills_v1';
 const CUSTOMERS_KEY = 'jewel_customers_v1';
 const BONDHOKI_KEY = 'jewel_bondhoki_v1';
@@ -40,11 +48,82 @@ const RATE_HISTORY_INIT_KEY = 'jewel_rate_history_init_v1';
 const KARIGOR_KEY = 'jewel_karigor_v1';
 const KARIGOR_INIT_KEY = 'jewel_karigor_init_v1';
 const EXPENSES_KEY = 'jewel_expenses_v1';
+const DRAFT_INVOICE_KEY = 'lj_unsaved_bill_draft';
+const LEGACY_DRAFT_INVOICE_KEY = 'jewel_draft_invoice_v1';
 export const GAS_URL_KEY = 'gas_url';
+
+let lastStorageQuotaWarnAt = 0;
+
+function safeSetItem(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    const now = Date.now();
+    if (now - lastStorageQuotaWarnAt > 8000) {
+      lastStorageQuotaWarnAt = now;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('swarnalekha:storage-quota', {
+            detail: {
+              key,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'Browser storage is full. Download a JSON backup or trim old item photos.',
+            },
+          })
+        );
+      }
+    }
+    return false;
+  }
+}
+
+export function loadDraftInvoice(): Invoice | null {
+  try {
+    const raw =
+      localStorage.getItem(DRAFT_INVOICE_KEY) || localStorage.getItem(LEGACY_DRAFT_INVOICE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.items)) {
+      if (!localStorage.getItem(DRAFT_INVOICE_KEY)) {
+        safeSetItem(DRAFT_INVOICE_KEY, raw);
+      }
+      return parsed as Invoice;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDraftInvoice(draft: Invoice | null): void {
+  try {
+    if (!draft) {
+      localStorage.removeItem(DRAFT_INVOICE_KEY);
+      localStorage.removeItem(LEGACY_DRAFT_INVOICE_KEY);
+    } else {
+      safeSetItem(DRAFT_INVOICE_KEY, JSON.stringify(draft));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function getStoredGasUrl(): string {
   try {
-    return (localStorage.getItem(GAS_URL_KEY) || '').trim();
+    const direct = (localStorage.getItem(GAS_URL_KEY) || '').trim();
+    if (direct) return direct;
+    const rawSettings =
+      localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(LEGACY_SETTINGS_KEY);
+    if (rawSettings) {
+      const parsed = JSON.parse(rawSettings);
+      if (parsed && typeof parsed.gasWebAppUrl === 'string' && parsed.gasWebAppUrl.trim()) {
+        return parsed.gasWebAppUrl.trim();
+      }
+    }
+    return '';
   } catch {
     return '';
   }
@@ -86,12 +165,14 @@ export const DEFAULT_SETTINGS: ShopSettings = {
   defaultSilverRate: 94,
   defaultSilver925Rate: 115,
   defaultBondhokiInterestRate: 2,
-  minAdvanceLockPct: 50,
+  minAdvanceLockPct: 60,
   openingCashBalance: 0,
   defaultPrintSize: 'A5',
-  defaultBillMode: 'TAX_INVOICE',
+  defaultBillMode: 'CASH_MEMO',
   invoiceTerms:
     'Purity & weight verified at counter at the time of delivery.\nGoods once sold can be exchanged as per showroom buyback policy.\nAll disputes subject to local jurisdiction only.',
+  invoiceTermsBn:
+    'ডেলিভারির সময় কাউন্টারে গহনার বিশুদ্ধতা ও ওজন যাচাই করে নেবেন।\nবিক্রিত গহনা শোরুমের বিনিময় নীতিমালা অনুযায়ী পরিবর্তনযোগ্য।\nযেকোনো বিবাদ স্থানীয় বিচারব্যবস্থার অধীন।',
   schemeTerms:
     'Redeemable against Gold/Diamond jewellery purchase only. Cash refund is not permitted upon maturity or early closure.\nPremature closure before 6 months earns Rs. 0 bonus; customer receives 100% of principal deposited as redeemable jewellery value.\nGold rate prevailing on the date of redemption will apply.',
   reminderLanguage: 'en',
@@ -160,10 +241,8 @@ function createSampleBill(params: {
 }
 
 export function createInitialSampleBills(): Invoice[] {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const today = now.toISOString().slice(0, 10);
+  const today = getTodayIST();
+  const [year, month] = today.split('-');
   const day2 = `${year}-${month}-04`;
   const day3 = `${year}-${month}-08`;
 
@@ -268,27 +347,48 @@ export function createInitialSampleBills(): Invoice[] {
 
 export function loadSettings(): ShopSettings {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const raw =
+      localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(LEGACY_SETTINGS_KEY);
     const gasUrl = getStoredGasUrl();
     if (!raw) {
       return { ...DEFAULT_SETTINGS, gasWebAppUrl: gasUrl || DEFAULT_SETTINGS.gasWebAppUrl };
     }
     const parsed = JSON.parse(raw);
-    return {
+    const hydrated: ShopSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      shopName:
+        typeof parsed.shopName === 'string' && parsed.shopName.trim()
+          ? parsed.shopName
+          : DEFAULT_SETTINGS.shopName,
       shopNameBn: parsed.shopNameBn ?? DEFAULT_SETTINGS.shopNameBn,
+      address:
+        typeof parsed.address === 'string' && parsed.address.trim()
+          ? parsed.address
+          : DEFAULT_SETTINGS.address,
+      phone:
+        typeof parsed.phone === 'string' && parsed.phone.trim()
+          ? parsed.phone
+          : DEFAULT_SETTINGS.phone,
       defaultGold24kRate:
-        parsed.defaultGold24kRate !== undefined
-          ? Number(parsed.defaultGold24kRate) || 0
+        parsed.defaultGold24kRate !== undefined && Number(parsed.defaultGold24kRate) > 0
+          ? Number(parsed.defaultGold24kRate)
           : DEFAULT_SETTINGS.defaultGold24kRate,
+      defaultGold22kRate:
+        parsed.defaultGold22kRate !== undefined && Number(parsed.defaultGold22kRate) > 0
+          ? Number(parsed.defaultGold22kRate)
+          : DEFAULT_SETTINGS.defaultGold22kRate,
+      defaultGold18kRate:
+        parsed.defaultGold18kRate !== undefined && Number(parsed.defaultGold18kRate) > 0
+          ? Number(parsed.defaultGold18kRate)
+          : DEFAULT_SETTINGS.defaultGold18kRate,
       defaultGold14kRate:
-        parsed.defaultGold14kRate !== undefined
-          ? Number(parsed.defaultGold14kRate) || 0
+        parsed.defaultGold14kRate !== undefined && Number(parsed.defaultGold14kRate) > 0
+          ? Number(parsed.defaultGold14kRate)
           : DEFAULT_SETTINGS.defaultGold14kRate,
       defaultGold9kRate:
-        parsed.defaultGold9kRate !== undefined
-          ? Number(parsed.defaultGold9kRate) || 0
+        parsed.defaultGold9kRate !== undefined && Number(parsed.defaultGold9kRate) > 0
+          ? Number(parsed.defaultGold9kRate)
           : DEFAULT_SETTINGS.defaultGold9kRate,
       markup22kPct:
         parsed.markup22kPct !== undefined
@@ -306,9 +406,13 @@ export function loadSettings(): ShopSettings {
         parsed.markup9kPct !== undefined
           ? Math.max(0, Number(parsed.markup9kPct) || 0)
           : DEFAULT_SETTINGS.markup9kPct,
+      defaultSilverRate:
+        parsed.defaultSilverRate !== undefined && Number(parsed.defaultSilverRate) > 0
+          ? Number(parsed.defaultSilverRate)
+          : DEFAULT_SETTINGS.defaultSilverRate,
       defaultSilver925Rate:
-        parsed.defaultSilver925Rate !== undefined
-          ? Number(parsed.defaultSilver925Rate) || 0
+        parsed.defaultSilver925Rate !== undefined && Number(parsed.defaultSilver925Rate) > 0
+          ? Number(parsed.defaultSilver925Rate)
           : DEFAULT_SETTINGS.defaultSilver925Rate,
       defaultBondhokiInterestRate:
         parsed.defaultBondhokiInterestRate !== undefined
@@ -326,6 +430,10 @@ export function loadSettings(): ShopSettings {
         typeof parsed.invoiceTerms === 'string' && parsed.invoiceTerms.trim()
           ? parsed.invoiceTerms
           : DEFAULT_SETTINGS.invoiceTerms,
+      invoiceTermsBn:
+        typeof parsed.invoiceTermsBn === 'string' && parsed.invoiceTermsBn.trim()
+          ? parsed.invoiceTermsBn
+          : DEFAULT_SETTINGS.invoiceTermsBn,
       schemeTerms:
         typeof parsed.schemeTerms === 'string' && parsed.schemeTerms.trim()
           ? parsed.schemeTerms
@@ -335,14 +443,108 @@ export function loadSettings(): ShopSettings {
       enableBondhoki: parsed.enableBondhoki !== undefined ? Boolean(parsed.enableBondhoki) : true,
       enableScheme: parsed.enableScheme !== undefined ? Boolean(parsed.enableScheme) : true,
     };
+    // Migrate legacy key into permanent lj_shop_settings key automatically
+    if (!localStorage.getItem(SETTINGS_KEY)) {
+      safeSetItem(SETTINGS_KEY, JSON.stringify(hydrated));
+    }
+    return hydrated;
   } catch {
     return { ...DEFAULT_SETTINGS, gasWebAppUrl: getStoredGasUrl() };
   }
 }
 
+/**
+ * Merges remote Google Sheet settings on top of local settings without ever letting
+ * blank strings or zeroed bullion rates overwrite valid local shop identity or rates.
+ */
+export function mergeRemoteSettingsSafely(
+  local: ShopSettings,
+  remote: Partial<ShopSettings> | undefined,
+  gasUrl: string
+): ShopSettings {
+  if (!remote || typeof remote !== 'object') {
+    return { ...local, gasWebAppUrl: gasUrl || local.gasWebAppUrl };
+  }
+  const next: ShopSettings = { ...local };
+  const nonEmptyStringFields: Array<keyof ShopSettings> = [
+    'shopName',
+    'shopNameBn',
+    'shopPrefix',
+    'tagline',
+    'address',
+    'phone',
+    'gstin',
+    'bisHuidRegNo',
+    'shopLogoBase64',
+    'invoiceTerms',
+    'invoiceTermsBn',
+    'schemeTerms',
+  ];
+  for (const field of nonEmptyStringFields) {
+    const val = remote[field];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      (next as unknown as Record<string, unknown>)[field] = val;
+    }
+  }
+  const positiveNumFields: Array<keyof ShopSettings> = [
+    'defaultGold24kRate',
+    'defaultGold22kRate',
+    'defaultGold18kRate',
+    'defaultGold14kRate',
+    'defaultGold9kRate',
+    'defaultSilverRate',
+    'defaultSilver925Rate',
+    'defaultBondhokiInterestRate',
+  ];
+  for (const field of positiveNumFields) {
+    const num = Number(remote[field]);
+    if (Number.isFinite(num) && num > 0) {
+      (next as unknown as Record<string, unknown>)[field] = num;
+    }
+  }
+  const nonNegNumFields: Array<keyof ShopSettings> = [
+    'markup22kPct',
+    'markup18kPct',
+    'markup14kPct',
+    'markup9kPct',
+    'minAdvanceLockPct',
+    'openingCashBalance',
+  ];
+  for (const field of nonNegNumFields) {
+    if (remote[field] !== undefined && remote[field] !== null && String(remote[field]).trim() !== '') {
+      const num = Number(remote[field]);
+      if (Number.isFinite(num) && num >= 0) {
+        (next as unknown as Record<string, unknown>)[field] = num;
+      }
+    }
+  }
+  if (remote.defaultPrintSize === 'A4' || remote.defaultPrintSize === 'A5') {
+    next.defaultPrintSize = remote.defaultPrintSize;
+  }
+  if (
+    remote.defaultBillMode === 'CASH_MEMO' ||
+    remote.defaultBillMode === 'TAX_INVOICE' ||
+    remote.defaultBillMode === 'ORDER' ||
+    remote.defaultBillMode === 'ESTIMATE'
+  ) {
+    next.defaultBillMode = remote.defaultBillMode;
+  }
+  if (remote.reminderLanguage === 'en' || remote.reminderLanguage === 'bn') {
+    next.reminderLanguage = remote.reminderLanguage;
+  }
+  if (remote.enableBondhoki !== undefined) {
+    next.enableBondhoki = Boolean(remote.enableBondhoki);
+  }
+  if (remote.enableScheme !== undefined) {
+    next.enableScheme = Boolean(remote.enableScheme);
+  }
+  next.gasWebAppUrl = (gasUrl || remote.gasWebAppUrl || local.gasWebAppUrl || '').trim();
+  return next;
+}
+
 export function saveSettings(settings: ShopSettings): void {
   setStoredGasUrl(settings.gasWebAppUrl);
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  safeSetItem(SETTINGS_KEY, JSON.stringify(settings));
 }
 
 export function loadBills(): Invoice[] {
@@ -351,8 +553,8 @@ export function loadBills(): Invoice[] {
     const raw = localStorage.getItem(BILLS_KEY);
     if (!initialized && !raw) {
       const samples = createInitialSampleBills();
-      localStorage.setItem(BILLS_KEY, JSON.stringify(samples));
-      localStorage.setItem(INITIALIZED_KEY, '1');
+      safeSetItem(BILLS_KEY, JSON.stringify(samples));
+      safeSetItem(INITIALIZED_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -364,8 +566,8 @@ export function loadBills(): Invoice[] {
 }
 
 export function saveBills(bills: Invoice[]): void {
-  localStorage.setItem(INITIALIZED_KEY, '1');
-  localStorage.setItem(BILLS_KEY, JSON.stringify(bills));
+  safeSetItem(INITIALIZED_KEY, '1');
+  safeSetItem(BILLS_KEY, JSON.stringify(bills));
 }
 
 export function loadStoredCustomers(): Customer[] {
@@ -380,7 +582,7 @@ export function loadStoredCustomers(): Customer[] {
 }
 
 export function saveCustomers(customers: Customer[]): void {
-  localStorage.setItem(CUSTOMERS_KEY, JSON.stringify(customers));
+  safeSetItem(CUSTOMERS_KEY, JSON.stringify(customers));
 }
 
 export function normalizeShopPrefix(shopPrefix?: string): string {
@@ -470,27 +672,31 @@ export function deriveCustomersFromBills(
   };
 
   for (const bill of sortedBills) {
-    if (bill.status === 'CANCELLED') continue;
+    if (bill.status === 'CANCELLED' || isConvertedOrderInvoice(bill)) continue;
     const mobileClean = sanitizeIndianMobile(bill.customerMobile);
     const nameClean = (bill.customerName || 'Walk-in Customer').trim();
     const key = mobileClean || nameClean.toLowerCase();
     if (!key) continue;
 
-    const openingDue = isOpeningDueInvoice(bill);
-    const billDue = Math.max(0, Number(bill.balanceDue ?? bill.dueAmount) || 0);
+    const countsAsRevenue = isRevenueCountingBill(bill);
+    const isOrderOrEstimate = isAdvanceOrderInvoice(bill);
+    const billDue = isOrderOrEstimate
+      ? 0
+      : Math.max(0, Number(bill.balanceDue ?? bill.dueAmount) || 0);
+    const maskedAadhaar = maskAadhaar(bill.customerAadhaar);
     const existing = map.get(key);
     if (existing) {
       existing.name = nameClean || existing.name;
       existing.mobile = mobileClean || existing.mobile;
       existing.address = bill.customerAddress?.trim() || existing.address;
       existing.pan = bill.customerPan?.trim().toUpperCase() || existing.pan;
-      existing.aadhaar = bill.customerAadhaar?.trim() || existing.aadhaar;
+      existing.aadhaar = maskedAadhaar || maskAadhaar(existing.aadhaar);
       existing.dob = bill.customerDob?.trim() || existing.dob;
       existing.anniversary = bill.customerAnniversary?.trim() || existing.anniversary;
       if (bill.customerId && !existing.customerId) {
         existing.customerId = bill.customerId;
       }
-      if (!openingDue) {
+      if (countsAsRevenue) {
         existing.totalBills += 1;
         existing.totalSpent = round2(existing.totalSpent + (Number(bill.grandTotal) || 0));
       }
@@ -507,11 +713,11 @@ export function deriveCustomersFromBills(
         mobile: mobileClean || bill.customerMobile,
         address: bill.customerAddress?.trim() || '',
         pan: bill.customerPan?.trim().toUpperCase() || '',
-        aadhaar: bill.customerAadhaar?.trim() || '',
+        aadhaar: maskedAadhaar,
         dob: bill.customerDob?.trim() || '',
         anniversary: bill.customerAnniversary?.trim() || '',
-        totalBills: openingDue ? 0 : 1,
-        totalSpent: openingDue ? 0 : round2(Number(bill.grandTotal) || 0),
+        totalBills: countsAsRevenue ? 1 : 0,
+        totalSpent: countsAsRevenue ? round2(Number(bill.grandTotal) || 0) : 0,
         totalDue: round2(billDue),
         lastVisitDate: bill.date,
       });
@@ -553,8 +759,8 @@ export function exportCustomersCSV(customers: Customer[]): void {
     'Last Visit Date',
   ];
   const escapeCsv = (val: string | number) => {
-    const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    const str = sanitizeSpreadsheetCell(val);
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -567,7 +773,7 @@ export function exportCustomersCSV(customers: Customer[]): void {
       c.mobile,
       c.address,
       c.pan || '',
-      c.aadhaar || '',
+      maskAadhaar(c.aadhaar),
       c.dob || '',
       c.anniversary || '',
       c.totalBills,
@@ -584,7 +790,7 @@ export function exportCustomersCSV(customers: Customer[]): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `customers_${new Date().toISOString().slice(0, 10)}.csv`;
+  link.download = `customers_${getTodayIST()}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -592,12 +798,9 @@ export function exportCustomersCSV(customers: Customer[]): void {
 }
 
 export function createInitialBondhokiLoans(): BondhokiLoan[] {
-  const now = new Date();
-  const year = now.getFullYear();
-  const loanDateObj = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000);
-  const dueDateObj = new Date(loanDateObj.getTime() + 180 * 24 * 60 * 60 * 1000);
-  const loanDate = loanDateObj.toISOString().slice(0, 10);
-  const dueDate = dueDateObj.toISOString().slice(0, 10);
+  const year = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
+  const loanDate = getTodayIST(-45);
+  const dueDate = getTodayIST(135);
 
   return [
     {
@@ -621,7 +824,7 @@ export function createInitialBondhokiLoans(): BondhokiLoan[] {
       paymentHistory: [
         {
           id: 'bl-pay-1',
-          date: new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+          date: getTodayIST(-15),
           interestPaid: 2500,
           principalPaid: 0,
           mode: 'Cash',
@@ -641,8 +844,8 @@ export function loadBondhokiLoans(): BondhokiLoan[] {
     const raw = localStorage.getItem(BONDHOKI_KEY);
     if (!initialized && !raw) {
       const samples = createInitialBondhokiLoans();
-      localStorage.setItem(BONDHOKI_KEY, JSON.stringify(samples));
-      localStorage.setItem(BONDHOKI_INIT_KEY, '1');
+      safeSetItem(BONDHOKI_KEY, JSON.stringify(samples));
+      safeSetItem(BONDHOKI_INIT_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -654,8 +857,8 @@ export function loadBondhokiLoans(): BondhokiLoan[] {
 }
 
 export function saveBondhokiLoans(loans: BondhokiLoan[]): void {
-  localStorage.setItem(BONDHOKI_INIT_KEY, '1');
-  localStorage.setItem(BONDHOKI_KEY, JSON.stringify(loans));
+  safeSetItem(BONDHOKI_INIT_KEY, '1');
+  safeSetItem(BONDHOKI_KEY, JSON.stringify(loans));
 }
 
 export function createDefaultAdminUser(): AppUser {
@@ -674,13 +877,13 @@ export function loadUsers(): AppUser[] {
     const raw = localStorage.getItem(USERS_KEY);
     if (!raw) {
       const defaults = [createDefaultAdminUser()];
-      localStorage.setItem(USERS_KEY, JSON.stringify(defaults));
+      safeSetItem(USERS_KEY, JSON.stringify(defaults));
       return defaults;
     }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) {
       const defaults = [createDefaultAdminUser()];
-      localStorage.setItem(USERS_KEY, JSON.stringify(defaults));
+      safeSetItem(USERS_KEY, JSON.stringify(defaults));
       return defaults;
     }
     const hasAdmin = parsed.some((u: AppUser) => u.role === 'ADMIN');
@@ -694,7 +897,7 @@ export function loadUsers(): AppUser[] {
 }
 
 export function saveUsers(users: AppUser[]): void {
-  localStorage.setItem(USERS_KEY, JSON.stringify(users));
+  safeSetItem(USERS_KEY, JSON.stringify(users));
 }
 
 export function loadSession(): SessionUser | null {
@@ -724,9 +927,8 @@ export function saveSession(user: SessionUser | null): void {
 }
 
 export function createInitialSchemes(): SwarnaSanchayScheme[] {
-  const now = new Date();
-  const year = now.getFullYear();
-  const startDate = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const year = Number(getTodayIST().slice(0, 4)) || new Date().getFullYear();
+  const startDate = getTodayIST(-90);
   const econ = calculateSchemeEconomics({
     durationMonths: 12,
     monthlyInstallment: 5000,
@@ -763,7 +965,7 @@ export function createInitialSchemes(): SwarnaSanchayScheme[] {
         {
           monthNumber: 2,
           paid: true,
-          paidDate: new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+          paidDate: getTodayIST(-60),
           amount: 5000,
           mode: 'UPI',
           note: 'Month 2',
@@ -771,7 +973,7 @@ export function createInitialSchemes(): SwarnaSanchayScheme[] {
         {
           monthNumber: 3,
           paid: true,
-          paidDate: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+          paidDate: getTodayIST(-30),
           amount: 5000,
           mode: 'UPI',
           note: 'Month 3',
@@ -790,8 +992,8 @@ export function loadSchemes(): SwarnaSanchayScheme[] {
     const raw = localStorage.getItem(SCHEMES_KEY);
     if (!initialized && !raw) {
       const samples = createInitialSchemes();
-      localStorage.setItem(SCHEMES_KEY, JSON.stringify(samples));
-      localStorage.setItem(SCHEMES_INIT_KEY, '1');
+      safeSetItem(SCHEMES_KEY, JSON.stringify(samples));
+      safeSetItem(SCHEMES_INIT_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -803,8 +1005,8 @@ export function loadSchemes(): SwarnaSanchayScheme[] {
 }
 
 export function saveSchemes(schemes: SwarnaSanchayScheme[]): void {
-  localStorage.setItem(SCHEMES_INIT_KEY, '1');
-  localStorage.setItem(SCHEMES_KEY, JSON.stringify(schemes));
+  safeSetItem(SCHEMES_INIT_KEY, '1');
+  safeSetItem(SCHEMES_KEY, JSON.stringify(schemes));
 }
 
 export function createInitialStockItems(): StockItem[] {
@@ -945,8 +1147,8 @@ export function loadStockItems(): StockItem[] {
     const raw = localStorage.getItem(STOCK_KEY);
     if (!initialized && !raw) {
       const samples = createInitialStockItems();
-      localStorage.setItem(STOCK_KEY, JSON.stringify(samples));
-      localStorage.setItem(STOCK_INIT_KEY, '1');
+      safeSetItem(STOCK_KEY, JSON.stringify(samples));
+      safeSetItem(STOCK_INIT_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -958,8 +1160,8 @@ export function loadStockItems(): StockItem[] {
 }
 
 export function saveStockItems(items: StockItem[]): void {
-  localStorage.setItem(STOCK_INIT_KEY, '1');
-  localStorage.setItem(STOCK_KEY, JSON.stringify(items));
+  safeSetItem(STOCK_INIT_KEY, '1');
+  safeSetItem(STOCK_KEY, JSON.stringify(items));
 }
 
 export function createInitialRateHistory(settings: ShopSettings): RateHistoryEntry[] {
@@ -983,7 +1185,7 @@ export function createInitialRateHistory(settings: ShopSettings): RateHistoryEnt
 
   return offsets.map((off) => {
     const d = new Date(now.getTime() - off.daysAgo * 24 * 60 * 60 * 1000);
-    const dateStr = d.toISOString().slice(0, 10);
+    const dateStr = formatDateIST(d);
     return {
       id: `rate-${dateStr}`,
       date: dateStr,
@@ -1005,8 +1207,8 @@ export function loadRateHistory(settings: ShopSettings): RateHistoryEntry[] {
     const raw = localStorage.getItem(RATE_HISTORY_KEY);
     if (!initialized && !raw) {
       const samples = createInitialRateHistory(settings);
-      localStorage.setItem(RATE_HISTORY_KEY, JSON.stringify(samples));
-      localStorage.setItem(RATE_HISTORY_INIT_KEY, '1');
+      safeSetItem(RATE_HISTORY_KEY, JSON.stringify(samples));
+      safeSetItem(RATE_HISTORY_INIT_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -1018,12 +1220,12 @@ export function loadRateHistory(settings: ShopSettings): RateHistoryEntry[] {
 }
 
 export function saveRateHistory(entries: RateHistoryEntry[]): void {
-  localStorage.setItem(RATE_HISTORY_INIT_KEY, '1');
-  localStorage.setItem(RATE_HISTORY_KEY, JSON.stringify(entries));
+  safeSetItem(RATE_HISTORY_INIT_KEY, '1');
+  safeSetItem(RATE_HISTORY_KEY, JSON.stringify(entries));
 }
 
 export function createInitialKarigorEntries(): KarigorEntry[] {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getTodayIST();
   const nowIso = new Date().toISOString();
   return [
     {
@@ -1049,8 +1251,8 @@ export function loadKarigorEntries(): KarigorEntry[] {
     const raw = localStorage.getItem(KARIGOR_KEY);
     if (!initialized && !raw) {
       const samples = createInitialKarigorEntries();
-      localStorage.setItem(KARIGOR_KEY, JSON.stringify(samples));
-      localStorage.setItem(KARIGOR_INIT_KEY, '1');
+      safeSetItem(KARIGOR_KEY, JSON.stringify(samples));
+      safeSetItem(KARIGOR_INIT_KEY, '1');
       return samples;
     }
     if (!raw) return [];
@@ -1062,8 +1264,8 @@ export function loadKarigorEntries(): KarigorEntry[] {
 }
 
 export function saveKarigorEntries(entries: KarigorEntry[]): void {
-  localStorage.setItem(KARIGOR_INIT_KEY, '1');
-  localStorage.setItem(KARIGOR_KEY, JSON.stringify(entries));
+  safeSetItem(KARIGOR_INIT_KEY, '1');
+  safeSetItem(KARIGOR_KEY, JSON.stringify(entries));
 }
 
 export function loadCashOutflows(): CashOutflowEntry[] {
@@ -1078,7 +1280,7 @@ export function loadCashOutflows(): CashOutflowEntry[] {
 }
 
 export function saveCashOutflows(entries: CashOutflowEntry[]): void {
-  localStorage.setItem(EXPENSES_KEY, JSON.stringify(entries));
+  safeSetItem(EXPENSES_KEY, JSON.stringify(entries));
 }
 
 export function downloadFullJsonBackup(
@@ -1094,7 +1296,7 @@ export function downloadFullJsonBackup(
 ): void {
   const payload = {
     exportedAt: new Date().toISOString(),
-    app: 'SwarnaLekha Jewellery Billing',
+    app: 'লক্ষ্মী ঝাঁপি | Lokkhi Jhapi — Jewellery Billing',
     settings,
     customers,
     bills,
@@ -1111,7 +1313,7 @@ export function downloadFullJsonBackup(
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `jewellery_shop_backup_${new Date().toISOString().slice(0, 10)}.json`;
+  link.download = `jewellery_shop_backup_${getTodayIST()}.json`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

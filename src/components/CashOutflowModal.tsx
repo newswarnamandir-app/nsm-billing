@@ -18,7 +18,9 @@ import {
 import {
   formatDateDisplay,
   formatINR,
+  getTodayIST,
   isAdvanceOrderInvoice,
+  isConvertedOrderInvoice,
   SINGLE_PAYMENT_MODES,
 } from '../utils/calculations';
 
@@ -87,7 +89,7 @@ export const CashOutflowModal: React.FC<CashOutflowModalProps> = ({
   onSaveOutflow,
   onDeleteOutflow,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIST();
   const [date, setDate] = useState(todayIso);
   const [category, setCategory] = useState<CashOutflowCategory>('SHOP_EXPENSE');
   const [amount, setAmount] = useState('');
@@ -100,7 +102,12 @@ export const CashOutflowModal: React.FC<CashOutflowModalProps> = ({
 
   const refundableBills = useMemo(() => {
     return bills
-      .filter((b) => b.status !== 'CANCELLED' && (Number(b.amountPaid) || 0) > 0)
+      .filter(
+        (b) =>
+          b.status !== 'CANCELLED' &&
+          !isConvertedOrderInvoice(b) &&
+          (Number(b.amountPaid) || 0) > 0
+      )
       .sort((a, b) => {
         const aOrder = isAdvanceOrderInvoice(a) ? 0 : 1;
         const bOrder = isAdvanceOrderInvoice(b) ? 0 : 1;
@@ -182,7 +189,7 @@ export const CashOutflowModal: React.FC<CashOutflowModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/70 p-4 backdrop-blur-xs"
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#0B132B]/70 p-4 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-label="Log Cash Outflow, Expense or Refund"

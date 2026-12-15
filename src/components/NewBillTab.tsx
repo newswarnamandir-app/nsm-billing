@@ -4,15 +4,12 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  ExternalLink,
   Eye,
   FileDown,
   History,
   Layers,
   Lock,
   MessageCircle,
-  Mic,
-  MicOff,
   Plus,
   Printer,
   RotateCcw,
@@ -22,17 +19,17 @@ import {
   ShieldAlert,
   Tag,
   Trash2,
-  Unlock,
   UserCheck,
   Wallet,
   X,
 } from 'lucide-react';
 import {
   BillItem,
-  BillMode,
   Customer,
   Invoice,
   MetalCategory,
+  OldExchangeMetalType,
+  OldExchangeRow,
   PrintSize,
   ShopSettings,
   SinglePaymentMode,
@@ -41,16 +38,22 @@ import {
   StoneWeightUnit,
 } from '../types';
 import {
+  aggregateOldExchangeItems,
   ALL_METAL_CATEGORIES,
   calculateInvoiceTotals,
   calculateOldExchange,
+  calculateOldExchangeRow,
   convertBhoriAnaRottiToGrams,
+  convertStoneToGrams,
+  derive24kFrom22k,
   formatINR,
   getDefaultRateForCategory,
   getInvoiceCashReceivedTotal,
   getMetalDisplayLabel,
   isAdvanceOrderInvoice,
   isSilverCategory,
+  maskAadhaar,
+  normalizeOldExchangeItems,
   normalizeSplitPayments,
   numberToIndianWords,
   recalculateItem,
@@ -62,7 +65,6 @@ import {
 } from '../utils/calculations';
 import { generateCustomerId } from '../utils/storage';
 import { getItemGroupsForCategory } from '../utils/itemMaster';
-import { useVoiceInput } from '../utils/useVoiceInput';
 import { shareInvoicePdfOnWhatsApp } from './InvoicePrintView';
 import { SizeChartModal } from './SizeChartModal';
 
@@ -159,6 +161,7 @@ interface NewBillTabProps {
   currentUserName?: string;
   canLogCashOutflow?: boolean;
   onOpenCashOutflow?: () => void;
+  hasUnsavedDraft?: boolean;
   onNotify?: (text: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
@@ -166,18 +169,12 @@ interface ItemComboboxProps {
   value: string;
   metalCategory: MetalCategory;
   onChange: (nextVal: string) => void;
-  isListening: boolean;
-  onToggleVoice: () => void;
-  voiceLangLabel: string;
 }
 
 const ItemCombobox: React.FC<ItemComboboxProps> = ({
   value,
   metalCategory,
   onChange,
-  isListening,
-  onToggleVoice,
-  voiceLangLabel,
 }) => {
   const [open, setOpen] = useState(false);
   const [browseAll, setBrowseAll] = useState(false);
@@ -246,30 +243,9 @@ const ItemCombobox: React.FC<ItemComboboxProps> = ({
             setOpen(true);
           }
         }}
-        className={`h-9 w-full rounded-md border bg-white pl-2.5 pr-14 text-sm font-medium text-slate-900 placeholder:text-xs placeholder:text-slate-400 focus:outline-none ${
-          isListening
-            ? 'border-red-500 ring-2 ring-red-500/20'
-            : 'border-slate-300 focus:border-amber-600'
-        }`}
+        className="h-9 w-full rounded-md border border-slate-300 bg-white pl-2.5 pr-9 text-sm font-medium text-slate-900 placeholder:text-xs placeholder:text-slate-400 focus:border-amber-600 focus:outline-none"
       />
-      <div className="absolute right-1 flex items-center gap-0.5">
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onToggleVoice}
-          title={
-            isListening
-              ? 'Listening... Click to stop'
-              : `Voice input for Item Name (${voiceLangLabel})`
-          }
-          className={`inline-flex h-7 w-6 items-center justify-center rounded transition-colors ${
-            isListening
-              ? 'animate-pulse bg-red-100 text-red-600 ring-1 ring-red-400'
-              : 'text-slate-400 hover:bg-[#FEF9EC] hover:text-[#B8860B]'
-          }`}
-        >
-          {isListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-        </button>
+      <div className="absolute right-1 flex items-center">
         <button
           type="button"
           onMouseDown={(e) => e.preventDefault()}
@@ -279,7 +255,7 @@ const ItemCombobox: React.FC<ItemComboboxProps> = ({
             setOpen((prev) => !prev);
           }}
           title={`Browse ${metalCategory} items`}
-          className="inline-flex h-7 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-[#0B132B]"
+          className="inline-flex h-7 w-7 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-[#0B132B]"
         >
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
@@ -383,6 +359,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   currentUserName = 'Staff',
   canLogCashOutflow = false,
   onOpenCashOutflow,
+  hasUnsavedDraft = false,
   onNotify,
 }) => {
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -396,6 +373,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   );
   const [autoFilledNotice, setAutoFilledNotice] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [confirmResetDraft, setConfirmResetDraft] = useState(false);
   const [sharingPdf, setSharingPdf] = useState(false);
   const [sizeChartModalOpen, setSizeChartModalOpen] = useState(false);
   const [sizeChartTargetIdx, setSizeChartTargetIdx] = useState(0);
@@ -418,18 +396,13 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
     [bhoriInput, anaInput, rottiInput]
   );
 
-  const {
-    listeningKey,
-    voiceLang,
-    setVoiceLang,
-    toggleVoiceInput,
-    iframeMicBannerOpen,
-    dismissIframeMicBanner,
-  } = useVoiceInput(onNotify);
-  const voiceLangLabel = voiceLang === 'bn-IN' ? 'বাংলা (bn-IN)' : 'English (en-IN)';
+  // Explicit Quick Payment / Advance Entry controls
+  const [quickPayAmount, setQuickPayAmount] = useState<number>(0);
+  const [quickPayMode, setQuickPayMode] = useState<SinglePaymentMode>('Cash');
+  const [paymentAddedNotice, setPaymentAddedNotice] = useState<string | null>(null);
 
   const isEstimate = isAdvanceOrderInvoice(draftInvoice);
-  const minAdvanceLockPct = Math.min(100, Math.max(0, Number(settings.minAdvanceLockPct ?? 50) || 0));
+  const minAdvanceLockPct = Math.min(100, Math.max(0, Number(settings.minAdvanceLockPct ?? 60) || 0));
   const orderAdvancePct = useMemo(() => {
     const gt = Number(draftInvoice.grandTotal) || 0;
     const paid = Number(draftInvoice.amountPaid) || 0;
@@ -438,7 +411,11 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
   }, [draftInvoice.grandTotal, draftInvoice.amountPaid]);
   const meetsMinAdvanceLock = (Number(draftInvoice.grandTotal) || 0) > 0 && orderAdvancePct >= minAdvanceLockPct;
   const effectiveRateLocked = isEstimate
-    ? meetsMinAdvanceLock || Boolean(draftInvoice.rateLockOverride)
+    ? draftInvoice.rateLockManualOverride === 'LOCKED'
+      ? true
+      : draftInvoice.rateLockManualOverride === 'UNLOCKED'
+        ? false
+        : meetsMinAdvanceLock || Boolean(draftInvoice.rateLockOverride)
     : false;
 
   const carriedForwardAdvance = useMemo(() => {
@@ -478,7 +455,14 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
     return undefined;
   }, [customers, draftInvoice.customerMobile, draftInvoice.customerId]);
 
-  const splitRows = useMemo(() => normalizeSplitPayments(draftInvoice), [draftInvoice]);
+  const splitRows = useMemo(() => {
+    if (Array.isArray(draftInvoice.splitPayments)) {
+      return draftInvoice.splitPayments.filter((r) => (Number(r.amount) || 0) > 0);
+    }
+    return normalizeSplitPayments(draftInvoice).filter((r) => (Number(r.amount) || 0) > 0);
+  }, [draftInvoice]);
+
+  const exchangeRows = useMemo(() => normalizeOldExchangeItems(draftInvoice), [draftInvoice]);
 
   const recomputeDraft = (
     nextPartial: Partial<Invoice>,
@@ -489,7 +473,17 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       ...nextPartial,
     };
     const items = merged.items.map(recalculateItem);
-    const oldExchange = calculateOldExchange(merged.oldExchange);
+    const nextExchangeRows =
+      nextPartial.oldExchangeItems !== undefined
+        ? nextPartial.oldExchangeItems.map(calculateOldExchangeRow)
+        : normalizeOldExchangeItems(merged);
+    const oldExchange =
+      nextPartial.oldExchangeItems !== undefined
+        ? aggregateOldExchangeItems(nextExchangeRows)
+        : nextExchangeRows.length > 0
+          ? aggregateOldExchangeItems(nextExchangeRows)
+          : calculateOldExchange(merged.oldExchange);
+
     const prevWasFullPaid =
       Math.abs((Number(draftInvoice.amountPaid) || 0) - (Number(draftInvoice.grandTotal) || 0)) < 0.5 &&
       (Number(draftInvoice.grandTotal) || 0) > 0;
@@ -505,7 +499,9 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
     let nextSplits: SplitPaymentRow[] =
       nextPartial.splitPayments !== undefined
         ? nextPartial.splitPayments
-        : normalizeSplitPayments(merged);
+        : Array.isArray(merged.splitPayments)
+          ? merged.splitPayments
+          : normalizeSplitPayments(merged).filter((r) => (Number(r.amount) || 0) > 0);
 
     const prelimSplitSum = round2(
       nextSplits.reduce((acc, row) => acc + Math.max(0, Number(row.amount) || 0), 0)
@@ -544,13 +540,21 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
     const computedAdvPct =
       totals.grandTotal > 0 ? round2((finalPaid / totals.grandTotal) * 100) : 0;
     const meetsMinLock = totals.grandTotal > 0 && computedAdvPct >= minAdvanceLockPct;
-    const overrideOn = Boolean(merged.rateLockOverride);
-    const nextIsRateLocked = isOrderMode ? meetsMinLock || overrideOn : merged.isRateLocked;
+    const manualChoice = merged.rateLockManualOverride;
+    const nextIsRateLocked = isOrderMode
+      ? manualChoice === 'LOCKED'
+        ? true
+        : manualChoice === 'UNLOCKED'
+          ? false
+          : meetsMinLock
+      : merged.isRateLocked;
+    const overrideOn = isOrderMode ? nextIsRateLocked && !meetsMinLock : false;
 
     return {
       ...merged,
       items,
       oldExchange,
+      oldExchangeItems: nextExchangeRows,
       discount: Number(merged.discount) || 0,
       splitPayments: nextSplits,
       paymentMode: nextPaymentMode,
@@ -559,7 +563,10 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
         ? {
             isRateLocked: nextIsRateLocked,
             rateLocked: nextIsRateLocked,
+            rateLockOverride: overrideOn,
+            rateLockManualOverride: manualChoice,
             advancePctAtBooking: computedAdvPct,
+            rateLockedDate: nextIsRateLocked ? merged.rateLockedDate || merged.date : undefined,
             rateLockedBy: overrideOn
               ? merged.rateLockedBy || currentUserName || 'Staff'
               : undefined,
@@ -567,29 +574,6 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
         : {}),
       ...totals,
     };
-  };
-
-  const handleBillModeChange = (mode: BillMode) => {
-    const patch: Partial<Invoice> = {
-      billMode: mode,
-      billType: mode,
-    };
-    if (mode === 'ORDER') {
-      patch.rateLockedDate = draftInvoice.date || new Date().toISOString().slice(0, 10);
-      if (!isEditing && draftInvoice.invoiceNumber.startsWith('INV-')) {
-        patch.invoiceNumber = draftInvoice.invoiceNumber.replace(/^INV-/, 'ORD-');
-      }
-      if (!draftInvoice.expectedDeliveryDate) {
-        const d = new Date();
-        d.setDate(d.getDate() + 10);
-        patch.expectedDeliveryDate = d.toISOString().slice(0, 10);
-      }
-    } else {
-      if (!isEditing && !draftInvoice.convertedFromOrderNo && draftInvoice.invoiceNumber.startsWith('ORD-')) {
-        patch.invoiceNumber = draftInvoice.invoiceNumber.replace(/^ORD-/, 'INV-');
-      }
-    }
-    onChangeDraft(recomputeDraft(patch, true));
   };
 
   const handleMobileChange = (val: string) => {
@@ -857,81 +841,204 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
     onChangeDraft(recomputeDraft({ items: nextItems }, true));
   };
 
-  const handleOldExchangeChange = (
-    field: 'grossWeight' | 'purityPercent' | 'ratePerGm',
-    value: number
-  ) => {
-    const nextExchange = calculateOldExchange({
-      ...draftInvoice.oldExchange,
-      [field]: Number(value) || 0,
+  const effectiveGold24kRate =
+    Number(settings.defaultGold24kRate) > 0
+      ? Number(settings.defaultGold24kRate)
+      : derive24kFrom22k(
+          Number(settings.defaultGold22kRate) || 7250,
+          settings.markup22kPct ?? 0
+        );
+
+  const handleAddExchangeRow = (metalType: OldExchangeMetalType = 'Old Gold') => {
+    const isSilver = metalType === 'Old Silver';
+    const nextRow: OldExchangeRow = calculateOldExchangeRow({
+      id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      metalType,
+      grossWeight: 0,
+      purityPercent: isSilver ? 80 : 91.6,
+      ratePerGm: isSilver ? Number(settings.defaultSilverRate) || 0 : effectiveGold24kRate,
+      exchangeValue: 0,
     });
-    onChangeDraft(recomputeDraft({ oldExchange: nextExchange }, true));
+    const nextRows = [...exchangeRows, nextRow];
+    onChangeDraft(recomputeDraft({ oldExchangeItems: nextRows }, true));
   };
 
+  const handleUpdateExchangeRow = (
+    rowId: string,
+    patch: Partial<Pick<OldExchangeRow, 'metalType' | 'grossWeight' | 'purityPercent' | 'ratePerGm'>>
+  ) => {
+    const nextRows = exchangeRows.map((row) => {
+      if (row.id !== rowId) return row;
+      const merged: OldExchangeRow = { ...row, ...patch };
+      if (patch.metalType && patch.metalType !== row.metalType) {
+        if (patch.metalType === 'Old Silver') {
+          merged.purityPercent = 80;
+          merged.ratePerGm = Number(settings.defaultSilverRate) || 0;
+        } else {
+          merged.purityPercent = 91.6;
+          merged.ratePerGm = effectiveGold24kRate;
+        }
+      }
+      return calculateOldExchangeRow(merged);
+    });
+    onChangeDraft(recomputeDraft({ oldExchangeItems: nextRows }, true));
+  };
+
+  const handleRemoveExchangeRow = (rowId: string) => {
+    const nextRows = exchangeRows.filter((row) => row.id !== rowId);
+    onChangeDraft(recomputeDraft({ oldExchangeItems: nextRows }, true));
+  };
+
+  const rawBillBeforeExchange = round2(
+    (Number(draftInvoice.taxableAmount) || 0) + (Number(draftInvoice.totalGst) || 0)
+  );
+  const excessOldExchangeCredit = round2(
+    Math.max(0, (Number(draftInvoice.oldExchange.exchangeValue) || 0) - rawBillBeforeExchange)
+  );
+  const overpaidAmount = round2(
+    Math.max(0, (Number(draftInvoice.amountPaid) || 0) - (Number(draftInvoice.grandTotal) || 0))
+  );
+
+  const applyCounterRoundDiscount = (step: 100 | 500) => {
+    const preDiscountTotals = calculateInvoiceTotals(
+      draftInvoice.items,
+      draftInvoice.oldExchange,
+      0,
+      draftInvoice.billMode,
+      0
+    );
+    const preGrand = preDiscountTotals.grandTotal;
+    if (preGrand <= 0) return;
+
+    const targetGrand = Math.floor(preGrand / step) * step;
+    if (targetGrand >= preGrand) {
+      if ((Number(draftInvoice.discount) || 0) > 0) {
+        onChangeDraft(recomputeDraft({ discount: 0 }, true));
+      }
+      return;
+    }
+
+    const delta = preGrand - targetGrand;
+    const taxFactor = draftInvoice.billMode === 'TAX_INVOICE' ? 1.03 : 1;
+    const baseDisc = round2(delta / taxFactor);
+    const candidates = [
+      baseDisc,
+      round2(Math.max(0, baseDisc - 0.5)),
+      round2(baseDisc + 0.5),
+      round2(Math.max(0, baseDisc - 1)),
+      round2(baseDisc + 1),
+    ];
+
+    let bestDisc = baseDisc;
+    let bestErr = Number.POSITIVE_INFINITY;
+    for (const cand of candidates) {
+      const testGrand = calculateInvoiceTotals(
+        draftInvoice.items,
+        draftInvoice.oldExchange,
+        cand,
+        draftInvoice.billMode,
+        0
+      ).grandTotal;
+      const err = Math.abs(testGrand - targetGrand);
+      if (err < bestErr) {
+        bestErr = err;
+        bestDisc = cand;
+        if (err === 0) break;
+      }
+    }
+
+    onChangeDraft(recomputeDraft({ discount: bestDisc }, true));
+  };
+
+  const handleRequestResetDraft = () => {
+    if (hasUnsavedDraft && !confirmResetDraft) {
+      setConfirmResetDraft(true);
+      return;
+    }
+    setConfirmResetDraft(false);
+    onResetDraft();
+  };
+
+  useEffect(() => {
+    if (!hasUnsavedDraft && confirmResetDraft) {
+      setConfirmResetDraft(false);
+    }
+  }, [hasUnsavedDraft, confirmResetDraft]);
+
   const handleSetFullPaid = () => {
-    const primaryMode: SinglePaymentMode = splitRows[0]?.mode || 'Cash';
+    const primaryMode: SinglePaymentMode = quickPayMode || splitRows[0]?.mode || 'Cash';
     const remainingForToday = round2(
       Math.max(0, (Number(draftInvoice.grandTotal) || 0) - carriedForwardAdvance)
     );
-    const nextSplits: SplitPaymentRow[] = [
-      {
-        id: splitRows[0]?.id || 'split-1',
-        mode: primaryMode,
-        amount: remainingForToday,
-      },
-    ];
-    onChangeDraft(recomputeDraft({ splitPayments: nextSplits }));
+    const nextSplits: SplitPaymentRow[] =
+      remainingForToday > 0
+        ? [
+            {
+              id: `split-${Date.now()}`,
+              mode: primaryMode,
+              amount: remainingForToday,
+            },
+          ]
+        : [];
+    const updated = recomputeDraft({
+      splitPayments: nextSplits,
+      rateLockManualOverride: undefined,
+    });
+    onChangeDraft(updated);
+    if (remainingForToday > 0) {
+      const msg = isEstimate
+        ? `Advance ₹${remainingForToday.toLocaleString('en-IN')} received & added ✓`
+        : `Payment ₹${remainingForToday.toLocaleString('en-IN')} received & added ✓`;
+      setPaymentAddedNotice(msg);
+      onNotify?.(msg, 'success');
+      setTimeout(() => setPaymentAddedNotice(null), 3500);
+    }
   };
 
-  const handleSplitRowChange = (
-    idx: number,
-    patch: Partial<Pick<SplitPaymentRow, 'mode' | 'amount'>>
-  ) => {
-    const nextSplits = splitRows.map((row, i) =>
-      i === idx
-        ? {
-            ...row,
-            ...patch,
-            amount:
-              patch.amount !== undefined ? Math.max(0, round2(Number(patch.amount) || 0)) : row.amount,
-          }
-        : row
-    );
-    onChangeDraft(recomputeDraft({ splitPayments: nextSplits }));
-  };
+  const handleAddQuickPayment = () => {
+    const amt = round2(Math.max(0, Number(quickPayAmount) || 0));
+    if (amt <= 0) {
+      onNotify?.(
+        isEstimate ? 'Enter an advance amount greater than ₹0 first.' : 'Enter a payment amount greater than ₹0 first.',
+        'error'
+      );
+      return;
+    }
+    const newRow: SplitPaymentRow = {
+      id: `split-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      mode: quickPayMode,
+      amount: amt,
+    };
+    const nextSplits: SplitPaymentRow[] = [...splitRows, newRow];
+    // When advance is added, clear manual unlock so >= 60% auto-lock kicks in cleanly
+    const updated = recomputeDraft({
+      splitPayments: nextSplits,
+      rateLockManualOverride:
+        draftInvoice.rateLockManualOverride === 'LOCKED' ? 'LOCKED' : undefined,
+    });
+    onChangeDraft(updated);
+    setQuickPayAmount(0);
 
-  const handleAddSplitRow = () => {
-    const usedModes = new Set(splitRows.map((r) => r.mode));
-    const nextMode =
-      SINGLE_PAYMENT_MODES.find((m) => !usedModes.has(m)) || SINGLE_PAYMENT_MODES[0];
-    const remaining = Math.max(0, round2((Number(draftInvoice.grandTotal) || 0) - (Number(draftInvoice.amountPaid) || 0)));
-    const nextSplits: SplitPaymentRow[] = [
-      ...splitRows,
-      {
-        id: `split-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        mode: nextMode,
-        amount: remaining,
-      },
-    ];
-    onChangeDraft(recomputeDraft({ splitPayments: nextSplits }));
+    const msg = isEstimate
+      ? `Advance ₹${amt.toLocaleString('en-IN')} received & added ✓`
+      : `Payment ₹${amt.toLocaleString('en-IN')} received & added ✓`;
+    setPaymentAddedNotice(msg);
+    onNotify?.(msg, 'success');
+    setTimeout(() => setPaymentAddedNotice(null), 4000);
   };
 
   const handleRemoveSplitRow = (idx: number) => {
-    if (splitRows.length <= 1) {
-      handleSplitRowChange(0, { amount: 0 });
-      return;
-    }
     const nextSplits = splitRows.filter((_, i) => i !== idx);
     onChangeDraft(recomputeDraft({ splitPayments: nextSplits }));
   };
 
-  const handleFillBalanceIntoSplit = (idx: number) => {
-    const othersSum = splitRows.reduce(
-      (sum, r, i) => (i === idx ? sum : sum + (Number(r.amount) || 0)),
-      0
+  const handleToggleRateLockCheckbox = (checked: boolean) => {
+    onChangeDraft(
+      recomputeDraft({
+        rateLockManualOverride: checked ? 'LOCKED' : 'UNLOCKED',
+        rateLockedBy: checked ? currentUserName : undefined,
+      })
     );
-    const fillAmount = Math.max(0, round2((Number(draftInvoice.grandTotal) || 0) - othersSum));
-    handleSplitRowChange(idx, { amount: fillAmount });
   };
 
   const validateBeforeAction = (): boolean => {
@@ -1000,46 +1107,36 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       {/* Top Counter Header with explicit + Create New Blank Bill */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-[#0B132B]">
-            {isEditing
-              ? `Invoice ${draftInvoice.invoiceNumber}`
-              : `Billing Counter · ${draftInvoice.invoiceNumber}`}
-          </h1>
-          <p className="text-xs text-slate-600">
-            Bills stay loaded on screen after saving so you can print, download PDF, or share on WhatsApp.
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`inline-flex items-center rounded-lg px-3 py-1 text-xs font-extrabold tracking-wider uppercase ${
+                draftInvoice.billMode === 'TAX_INVOICE'
+                  ? 'bg-[#0B132B] text-[#D4AF37] border border-[#D4AF37]/60'
+                  : isEstimate
+                    ? 'bg-[#FEF9EC] text-[#785106] border border-[#D4AF37]'
+                    : 'bg-[#0B132B] text-[#F5E6C4]'
+              }`}
+            >
+              {draftInvoice.billMode === 'TAX_INVOICE'
+                ? 'TAX INVOICE · GST 3%'
+                : isEstimate
+                  ? 'ADVANCE ORDER'
+                  : 'CASH MEMO · NON-GST'}
+            </span>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-[#0B132B]">
+              {draftInvoice.invoiceNumber}
+            </h1>
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            {isEstimate
+              ? 'Custom ornament booking · Exchange & advance receipt stays ready for print or WhatsApp.'
+              : draftInvoice.billMode === 'TAX_INVOICE'
+                ? 'GST 3% (CGST 1.5% + SGST 1.5%) Tax Invoice · Ready for print, PDF or WhatsApp.'
+                : 'Non-GST Cash Memo · Ready for print, PDF or WhatsApp.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            className="inline-flex h-[42px] items-center rounded-lg border border-[#E8DFD1] bg-white p-1"
-            title="Voice input language"
-          >
-            <Mic className="mx-1.5 h-3.5 w-3.5 text-[#B8860B]" />
-            <button
-              type="button"
-              onClick={() => setVoiceLang('en-IN')}
-              className={`rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
-                voiceLang === 'en-IN'
-                  ? 'bg-[#0B132B] text-[#F5E6C4]'
-                  : 'text-slate-600 hover:bg-[#FAF7F2]'
-              }`}
-            >
-              EN
-            </button>
-            <button
-              type="button"
-              onClick={() => setVoiceLang('bn-IN')}
-              className={`rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
-                voiceLang === 'bn-IN'
-                  ? 'bg-[#0B132B] text-[#F5E6C4]'
-                  : 'text-slate-600 hover:bg-[#FAF7F2]'
-              }`}
-            >
-              বাংলা
-            </button>
-          </div>
-
           {canLogCashOutflow && onOpenCashOutflow && (
             <button
               type="button"
@@ -1060,49 +1157,48 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             Size Chart
           </button>
 
-          <button
-            type="button"
-            onClick={onResetDraft}
-            className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold sm:text-sm"
-          >
-            + Create New Blank Bill
-          </button>
-        </div>
-      </div>
+          {hasUnsavedDraft && !isEditing && (
+            confirmResetDraft ? (
+              <div className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs">
+                <span className="font-bold text-rose-800">Clear saved draft?</span>
+                <button
+                  type="button"
+                  onClick={handleRequestResetDraft}
+                  className="rounded-lg bg-rose-700 px-2.5 py-1 font-bold text-white hover:bg-rose-800"
+                >
+                  Yes, Clear Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetDraft(false)}
+                  className="rounded-lg border border-rose-200 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Keep
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleRequestResetDraft}
+                className="btn-danger-soft inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-3.5 py-2 text-xs font-bold sm:text-sm"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Clear Draft
+              </button>
+            )
+          )}
 
-      {/* Voice Typing Restricted-Iframe Banner */}
-      {iframeMicBannerOpen && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D4AF37]/70 bg-[#FEF9EC] px-4 py-3 text-xs text-[#785106] shadow-xs"
-        >
-          <div className="flex items-center gap-2.5">
-            <Mic className="h-4 w-4 shrink-0 text-[#B8860B]" />
-            <span>
-              <strong>Voice Typing Needs Full Browser Tab:</strong> Embedded preview iframes restrict microphone access. Open in a standalone tab for smooth English &amp; Bengali voice billing.
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <a
-              href={typeof window !== 'undefined' ? window.location.href : '#'}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn-gold inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap px-3.5 py-1.5 text-xs font-bold"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              Open Full Browser Tab for Voice Typing
-            </a>
+          {(!hasUnsavedDraft || isEditing) && (
             <button
               type="button"
-              onClick={dismissIframeMicBanner}
-              aria-label="Dismiss voice typing notice"
-              className="btn-secondary inline-flex h-9 w-9 items-center justify-center"
+              onClick={handleRequestResetDraft}
+              className="btn-secondary inline-flex min-h-[42px] items-center gap-1.5 whitespace-nowrap px-4 py-2 text-xs font-bold sm:text-sm"
             >
-              <X className="h-4 w-4" />
+              + Create New Blank Bill
             </button>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Cancelled Invoice Audit Banner */}
       {draftInvoice.status === 'CANCELLED' && (
@@ -1171,59 +1267,10 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
         </div>
       )}
 
-      {/* Top Quick Bar */}
+      {/* Top Quick Bar (Clean Document Details + Rates — No Mode Switch Box) */}
       <section className="luxury-card rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
-          {/* Bill Mode Toggle — 3 Distinct Indian Showroom Modes */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-slate-500">Bill Type</span>
-              {isEstimate &&
-                (effectiveRateLocked ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
-                    <Lock className="h-3.5 w-3.5" />
-                    {draftInvoice.rateLockOverride && !meetsMinAdvanceLock
-                      ? `Rate Locked (Override by ${draftInvoice.rateLockedBy || currentUserName})`
-                      : `Rate Locked @ Booking Rate (${orderAdvancePct.toFixed(0)}% Adv)`}
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 text-xs font-bold text-red-700">
-                    <Unlock className="h-3.5 w-3.5" />
-                    Rate NOT Locked ({orderAdvancePct.toFixed(0)}% &lt; {minAdvanceLockPct}% Min)
-                  </span>
-                ))}
-            </div>
-            <div className="inline-flex flex-wrap gap-1.5 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] p-1">
-              {(
-                [
-                  { id: 'ORDER', label: 'ADVANCE ORDER (Rate Lock)' },
-                  { id: 'CASH_MEMO', label: 'CASH MEMO (Non-GST)' },
-                  { id: 'TAX_INVOICE', label: 'TAX INVOICE (GST 3%)' },
-                ] as const
-              ).map((mode) => {
-                const active =
-                  mode.id === 'ORDER'
-                    ? isAdvanceOrderInvoice(draftInvoice)
-                    : draftInvoice.billMode === mode.id;
-                return (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    onClick={() => handleBillModeChange(mode.id)}
-                    className={`min-h-[42px] whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-bold tracking-wide transition-all sm:text-[13px] ${
-                      active
-                        ? 'bg-[#0B132B] text-[#F5E6C4] shadow-xs'
-                        : 'text-[#0B132B]/70 hover:bg-white hover:text-[#0B132B]'
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Invoice No & Date + Expected Delivery (Order) + Bhori Helper + Saved Rates */}
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
+          {/* Invoice/Order No, Date & Expected Delivery */}
           <div className="flex flex-wrap items-end gap-3">
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-600">
@@ -1285,74 +1332,53 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
             </button>
+          </div>
 
-            {/* Today's Saved Rates Display (All 6 Metals) */}
-            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] px-3.5 py-2">
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">22K</div>
-                <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
-                  ₹{settings.defaultGold22kRate.toLocaleString('en-IN')}
-                </div>
+          {/* Today's Saved Rates Display (All 6 Metals) */}
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] px-3.5 py-2">
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">22K</div>
+              <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
+                ₹{settings.defaultGold22kRate.toLocaleString('en-IN')}
               </div>
-              <div className="h-5 w-px bg-[#E8DFD1]" />
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">18K</div>
-                <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
-                  ₹{settings.defaultGold18kRate.toLocaleString('en-IN')}
-                </div>
+            </div>
+            <div className="h-5 w-px bg-[#E8DFD1]" />
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">18K</div>
+              <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
+                ₹{settings.defaultGold18kRate.toLocaleString('en-IN')}
               </div>
-              <div className="h-5 w-px bg-[#E8DFD1]" />
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">14K</div>
-                <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
-                  ₹{(settings.defaultGold14kRate || 0).toLocaleString('en-IN')}
-                </div>
+            </div>
+            <div className="h-5 w-px bg-[#E8DFD1]" />
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">14K</div>
+              <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
+                ₹{(settings.defaultGold14kRate || 0).toLocaleString('en-IN')}
               </div>
-              <div className="h-5 w-px bg-[#E8DFD1]" />
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">9K</div>
-                <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
-                  ₹{(settings.defaultGold9kRate || 0).toLocaleString('en-IN')}
-                </div>
+            </div>
+            <div className="h-5 w-px bg-[#E8DFD1]" />
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">9K</div>
+              <div className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
+                ₹{(settings.defaultGold9kRate || 0).toLocaleString('en-IN')}
               </div>
-              <div className="h-5 w-px bg-[#E8DFD1]" />
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Silver</div>
-                <div className="font-mono text-xs font-bold text-[#0B132B] tabular-nums">
-                  ₹{settings.defaultSilverRate.toLocaleString('en-IN')}
-                </div>
+            </div>
+            <div className="h-5 w-px bg-[#E8DFD1]" />
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Silver</div>
+              <div className="font-mono text-xs font-bold text-[#0B132B] tabular-nums">
+                ₹{settings.defaultSilverRate.toLocaleString('en-IN')}
               </div>
-              <div className="h-5 w-px bg-[#E8DFD1]" />
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">925 Sil</div>
-                <div className="font-mono text-xs font-bold text-[#0B132B] tabular-nums">
-                  ₹{(settings.defaultSilver925Rate || 0).toLocaleString('en-IN')}
-                </div>
+            </div>
+            <div className="h-5 w-px bg-[#E8DFD1]" />
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">925 Sil</div>
+              <div className="font-mono text-xs font-bold text-[#0B132B] tabular-nums">
+                ₹{(settings.defaultSilver925Rate || 0).toLocaleString('en-IN')}
               </div>
             </div>
           </div>
         </div>
-
-        {/* Advance Order Rate Locked Status Strip */}
-        {isEstimate && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D4AF37]/70 bg-[#FEF9EC] px-4 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-2 text-[#785106]">
-              <Lock className="h-4 w-4 text-[#B8860B]" />
-              <strong className="text-[#0B132B]">Locked @ Today&apos;s Rate:</strong>
-              <span>
-                Booking gold rate is locked for this order (22K ₹
-                {settings.defaultGold22kRate.toLocaleString('en-IN')}/g · 18K ₹
-                {settings.defaultGold18kRate.toLocaleString('en-IN')}/g). Print produces an{' '}
-                <strong>ORDER BOOKING &amp; ADVANCE RECEIPT</strong>.
-              </span>
-            </div>
-            {draftInvoice.expectedDeliveryDate && (
-              <span className="font-mono font-bold text-[#0B132B]">
-                Delivery: {draftInvoice.expectedDeliveryDate}
-              </span>
-            )}
-          </div>
-        )}
 
         {/* Collapsible Bhori / Ana / Rotti to Gram Converter */}
         {bhoriOpen && (
@@ -1557,53 +1583,18 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
           </div>
 
           <div className="md:col-span-4">
-            <label className="mb-1 flex items-center justify-between text-xs font-semibold text-slate-600">
-              <span>Customer Name</span>
-              {listeningKey === 'customer-name' && (
-                <span className="animate-pulse text-[11px] font-bold text-red-600">
-                  Listening ({voiceLang === 'bn-IN' ? 'বাংলা' : 'EN'})...
-                </span>
-              )}
+            <label className="mb-1 block text-xs font-semibold text-slate-600">
+              Customer Name
             </label>
-            <div className="relative flex items-center">
-              <input
-                type="text"
-                placeholder="Enter full name or tap mic"
-                value={draftInvoice.customerName}
-                onChange={(e) =>
-                  onChangeDraft({ ...draftInvoice, customerName: e.target.value })
-                }
-                className={`h-11 w-full rounded-lg border bg-white pl-3 pr-10 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none ${
-                  listeningKey === 'customer-name'
-                    ? 'border-red-500 ring-2 ring-red-500/20'
-                    : 'border-slate-300 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20'
-                }`}
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  toggleVoiceInput('customer-name', (spokenText) =>
-                    onChangeDraft({ ...draftInvoice, customerName: spokenText })
-                  )
-                }
-                title={
-                  listeningKey === 'customer-name'
-                    ? 'Stop voice input'
-                    : `Speak Customer Name (${voiceLangLabel})`
-                }
-                className={`absolute right-1.5 inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
-                  listeningKey === 'customer-name'
-                    ? 'animate-pulse bg-red-100 text-red-600 ring-1 ring-red-400'
-                    : 'text-slate-400 hover:bg-[#FEF9EC] hover:text-[#B8860B]'
-                }`}
-              >
-                {listeningKey === 'customer-name' ? (
-                  <MicOff className="h-4 w-4" />
-                ) : (
-                  <Mic className="h-4 w-4" />
-                )}
-              </button>
-            </div>
+            <input
+              type="text"
+              placeholder="Enter customer full name"
+              value={draftInvoice.customerName}
+              onChange={(e) =>
+                onChangeDraft({ ...draftInvoice, customerName: e.target.value })
+              }
+              className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 focus:outline-none"
+            />
           </div>
 
           <div className="md:col-span-5">
@@ -1679,11 +1670,22 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                 <input
                   type="text"
                   maxLength={14}
-                  placeholder="12-digit Aadhaar"
+                  placeholder="XXXX-XXXX-1234 (auto-masked)"
                   value={draftInvoice.customerAadhaar || ''}
-                  onChange={(e) =>
-                    onChangeDraft({ ...draftInvoice, customerAadhaar: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const digits = raw.replace(/\D/g, '');
+                    onChangeDraft({
+                      ...draftInvoice,
+                      customerAadhaar: digits.length >= 12 ? maskAadhaar(raw) : raw,
+                    });
+                  }}
+                  onBlur={(e) => {
+                    const masked = maskAadhaar(e.target.value);
+                    if (masked !== (draftInvoice.customerAadhaar || '')) {
+                      onChangeDraft({ ...draftInvoice, customerAadhaar: masked });
+                    }
+                  }}
                   className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 focus:border-amber-600 focus:outline-none"
                 />
               </div>
@@ -1752,7 +1754,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-[#E8DFD1] bg-white p-0.5">
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#E8DEC8] bg-white p-1">
                 {(
                   [
                     { id: 'ALL', label: 'All Stock' },
@@ -1764,7 +1766,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                     key={f.id}
                     type="button"
                     onClick={() => setStockFilterType(f.id)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                    className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-bold transition-colors ${
                       stockFilterType === f.id
                         ? 'bg-[#0B132B] text-[#F5E6C4]'
                         : 'text-[#5C5346] hover:text-[#0B132B]'
@@ -1917,13 +1919,6 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                         value={item.itemName}
                         metalCategory={item.metalCategory}
                         onChange={(nextName) => handleItemChange(idx, 'itemName', nextName)}
-                        isListening={listeningKey === `item-name-${idx}`}
-                        onToggleVoice={() =>
-                          toggleVoiceInput(`item-name-${idx}`, (spokenText) =>
-                            handleItemChange(idx, 'itemName', spokenText)
-                          )
-                        }
-                        voiceLangLabel={voiceLangLabel}
                       />
                       <div className="flex items-center gap-1">
                         <input
@@ -2109,9 +2104,30 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                   </td>
 
                   <td className="px-2 py-2.5">
-                    <div className="flex h-9 items-center justify-end rounded-md border border-[#D4AF37]/60 bg-[#FEF9EC] px-2.5 font-mono text-sm font-extrabold text-[#785106] tabular-nums">
-                      {round3(Number(item.netWeight) || 0).toFixed(3)}g
-                    </div>
+                    {(() => {
+                      const stoneExceedsGross =
+                        (Number(item.stoneWeight) || 0) > 0 &&
+                        convertStoneToGrams(item.stoneWeight, item.stoneWeightUnit) >
+                          (Number(item.grossWeight) || 0);
+                      return (
+                        <div>
+                          <div
+                            className={`flex h-9 items-center justify-end rounded-md border px-2.5 font-mono text-sm font-extrabold tabular-nums ${
+                              stoneExceedsGross
+                                ? 'border-rose-400 bg-rose-50 text-rose-700'
+                                : 'border-[#D4AF37]/60 bg-[#FEF9EC] text-[#785106]'
+                            }`}
+                          >
+                            {round3(Number(item.netWeight) || 0).toFixed(3)}g
+                          </div>
+                          {stoneExceedsGross && (
+                            <span className="mt-0.5 block text-[10px] font-bold leading-tight text-rose-700">
+                              Stone &gt; Gross!
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
 
                   <td className="px-2 py-2.5">
@@ -2224,13 +2240,6 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                     value={item.itemName}
                     metalCategory={item.metalCategory}
                     onChange={(nextName) => handleItemChange(idx, 'itemName', nextName)}
-                    isListening={listeningKey === `item-name-${idx}`}
-                    onToggleVoice={() =>
-                      toggleVoiceInput(`item-name-${idx}`, (spokenText) =>
-                        handleItemChange(idx, 'itemName', spokenText)
-                      )
-                    }
-                    voiceLangLabel={voiceLangLabel}
                   />
                 </div>
 
@@ -2400,12 +2409,43 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between rounded-xl border border-[#D4AF37]/60 bg-[#FEF9EC] px-3.5 py-2.5">
-                  <span className="text-xs font-bold text-[#785106]">Auto Net Weight</span>
-                  <span className="font-mono text-base font-extrabold text-[#785106] tabular-nums">
-                    {round3(Number(item.netWeight) || 0).toFixed(3)} g
-                  </span>
-                </div>
+                {(() => {
+                  const stoneExceedsGross =
+                    (Number(item.stoneWeight) || 0) > 0 &&
+                    convertStoneToGrams(item.stoneWeight, item.stoneWeightUnit) >
+                      (Number(item.grossWeight) || 0);
+                  return (
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 ${
+                        stoneExceedsGross
+                          ? 'border-rose-300 bg-rose-50'
+                          : 'border-[#D4AF37]/60 bg-[#FEF9EC]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span
+                          className={`text-xs font-bold ${
+                            stoneExceedsGross ? 'text-rose-800' : 'text-[#785106]'
+                          }`}
+                        >
+                          Auto Net Weight
+                        </span>
+                        <span
+                          className={`font-mono text-base font-extrabold tabular-nums ${
+                            stoneExceedsGross ? 'text-rose-700' : 'text-[#785106]'
+                          }`}
+                        >
+                          {round3(Number(item.netWeight) || 0).toFixed(3)} g
+                        </span>
+                      </div>
+                      {stoneExceedsGross && (
+                        <p className="mt-1 text-[11px] font-bold text-rose-700">
+                          Stone weight exceeds Gross weight — Net Weight is clamped to 0.000g. Check unit (gm/cent/carat).
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Rate + Making Charge */}
                 <div className="grid grid-cols-2 gap-3">
@@ -2485,103 +2525,224 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Old Gold Exchange + Discount + Payment */}
         <div className="luxury-card space-y-5 rounded-2xl p-5 sm:p-6 lg:col-span-7">
-          <div>
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-display text-lg font-bold text-[#0B132B]">
-                Old Gold / Silver Exchange Sub-Calculator
-              </h3>
-              <span className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
-                Exchange Deduction: -{formatINR(draftInvoice.oldExchange.exchangeValue)}
-              </span>
+          {/* Multi-Row Old Gold & Old Silver Exchange (Available in Orders, Cash Memo & Tax Invoice) */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#0B132B]">
+                  Old Gold &amp; Old Silver Exchange
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Add Old Gold, Old Silver, or both to deduct exchange credit cleanly.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {draftInvoice.oldExchange.exchangeValue > 0 && (
+                  <span className="font-mono text-xs font-bold text-[#B8860B] tabular-nums">
+                    Total Deduction: -{formatINR(draftInvoice.oldExchange.exchangeValue)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleAddExchangeRow('Old Gold')}
+                  className="btn-secondary inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap px-3 py-1.5 text-xs font-bold"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[#B8860B]" />
+                  Add Exchange
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  Old Gold Gross Wt (gm)
-                </label>
-                <NumericInput
-                  value={draftInvoice.oldExchange.grossWeight}
-                  decimals={3}
-                  placeholder="0.000"
-                  onChangeValue={(num) => handleOldExchangeChange('grossWeight', round3(num))}
-                  className="h-10 w-full rounded-lg border border-[#E8DFD1] px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-1">
-                  <label className="text-xs font-semibold text-slate-600">
-                    Purity / Tunch (%)
-                  </label>
-                  <div className="flex items-center gap-1">
-                    {[91.6, 85, 75].map((pct) => (
-                      <button
-                        key={pct}
-                        type="button"
-                        onClick={() => handleOldExchangeChange('purityPercent', pct)}
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
-                          Math.abs((Number(draftInvoice.oldExchange.purityPercent) || 0) - pct) < 0.1
-                            ? 'bg-[#0B132B] text-[#F5E6C4]'
-                            : 'bg-[#FAF7F2] text-[#5C5346] hover:bg-[#EFE7DA]'
-                        }`}
-                      >
-                        {pct}%
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <NumericInput
-                  value={draftInvoice.oldExchange.purityPercent}
-                  max={100}
-                  placeholder="91.6"
-                  onChangeValue={(num) => handleOldExchangeChange('purityPercent', num)}
-                  className="h-10 w-full rounded-lg border border-[#E8DFD1] px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-1">
-                  <label className="text-xs font-semibold text-slate-600">
-                    Rate (₹/gm)
-                  </label>
+            {exchangeRows.length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-[#D6C7B2] bg-[#FAF7F2]/60 px-4 py-3 text-xs text-[#6E6354]">
+                <span>No old gold or silver exchanged on this {isEstimate ? 'order' : 'bill'}.</span>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      handleOldExchangeChange('ratePerGm', settings.defaultGold22kRate || 0)
-                    }
-                    className="text-[10px] font-bold text-[#B8860B] hover:underline"
+                    onClick={() => handleAddExchangeRow('Old Gold')}
+                    className="rounded-lg border border-[#D4AF37]/70 bg-white px-2.5 py-1 text-[11px] font-bold text-[#785106] hover:bg-[#FEF9EC]"
                   >
-                    Use 22K Rate
+                    + Old Gold
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddExchangeRow('Old Silver')}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B132B] hover:bg-slate-50"
+                  >
+                    + Old Silver
                   </button>
                 </div>
-                <NumericInput
-                  value={draftInvoice.oldExchange.ratePerGm}
-                  placeholder="0"
-                  onChangeValue={(num) => handleOldExchangeChange('ratePerGm', num)}
-                  className="h-10 w-full rounded-lg border border-[#E8DFD1] px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                />
               </div>
-            </div>
-            {draftInvoice.oldExchange.grossWeight > 0 && (
-              <p className="mt-1.5 font-mono text-xs text-slate-500 tabular-nums">
-                Formula: {round3(draftInvoice.oldExchange.grossWeight).toFixed(3)}g × (
-                {draftInvoice.oldExchange.purityPercent}% / 100) = Fine{' '}
-                {round3(
-                  draftInvoice.oldExchange.grossWeight *
-                    (draftInvoice.oldExchange.purityPercent / 100)
-                ).toFixed(3)}
-                g × ₹{draftInvoice.oldExchange.ratePerGm}/gm ={' '}
-                <strong className="text-[#0B132B]">
-                  {formatINR(draftInvoice.oldExchange.exchangeValue)}
-                </strong>
-              </p>
+            ) : (
+              <div className="space-y-3">
+                {exchangeRows.map((row, rIdx) => {
+                  const isSilverRow = row.metalType === 'Old Silver';
+                  const presets = isSilverRow ? [92.5, 80, 70] : [91.6, 85, 75];
+                  return (
+                    <div
+                      key={row.id}
+                      className="rounded-xl border border-[#E8DFD1] bg-[#FDFBF7] p-3.5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-bold text-[#6E6354]">
+                            #{rIdx + 1}
+                          </span>
+                          <select
+                            value={row.metalType}
+                            onChange={(e) =>
+                              handleUpdateExchangeRow(row.id, {
+                                metalType: e.target.value as OldExchangeMetalType,
+                              })
+                            }
+                            className="h-8 rounded-lg border border-[#D6C7B2] bg-white px-2.5 text-xs font-bold text-[#0B132B] focus:border-[#D4AF37] focus:outline-none"
+                          >
+                            <option value="Old Gold">Old Gold</option>
+                            <option value="Old Silver">Old Silver</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2.5">
+                          <span className="font-mono text-xs font-extrabold text-[#B8860B] tabular-nums">
+                            -{formatINR(row.exchangeValue)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveExchangeRow(row.id)}
+                            aria-label="Remove exchange row"
+                            className="btn-danger-soft inline-flex h-8 w-8 items-center justify-center"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1 block text-xs font-semibold text-slate-600">
+                            Gross Wt (gm)
+                          </label>
+                          <NumericInput
+                            value={row.grossWeight}
+                            decimals={3}
+                            placeholder="0.000"
+                            onChangeValue={(num) =>
+                              handleUpdateExchangeRow(row.id, { grossWeight: round3(num) })
+                            }
+                            className="h-10 w-full rounded-lg border border-[#E8DFD1] bg-white px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between gap-1">
+                            <label className="text-xs font-semibold text-slate-600">
+                              Purity / Tunch (%)
+                            </label>
+                            <div className="flex items-center gap-1">
+                              {presets.map((pct) => (
+                                <button
+                                  key={pct}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateExchangeRow(row.id, { purityPercent: pct })
+                                  }
+                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+                                    Math.abs((Number(row.purityPercent) || 0) - pct) < 0.1
+                                      ? 'bg-[#0B132B] text-[#F5E6C4]'
+                                      : 'bg-[#FAF7F2] text-[#5C5346] hover:bg-[#EFE7DA]'
+                                  }`}
+                                >
+                                  {pct}%
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <NumericInput
+                            value={row.purityPercent}
+                            max={100}
+                            placeholder={isSilverRow ? '80' : '91.6'}
+                            onChangeValue={(num) =>
+                              handleUpdateExchangeRow(row.id, { purityPercent: num })
+                            }
+                            className="h-10 w-full rounded-lg border border-[#E8DFD1] bg-white px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between gap-1">
+                            <label className="text-xs font-semibold text-slate-600">
+                              Rate (₹/gm)
+                            </label>
+                            {isSilverRow ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateExchangeRow(row.id, {
+                                    ratePerGm: Number(settings.defaultSilverRate) || 0,
+                                  })
+                                }
+                                className="text-[10px] font-bold text-[#0B132B] hover:underline"
+                              >
+                                Silver Rate
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateExchangeRow(row.id, {
+                                      ratePerGm: effectiveGold24kRate,
+                                    })
+                                  }
+                                  className="text-[10px] font-bold text-[#B8860B] hover:underline"
+                                >
+                                  24K
+                                </button>
+                                <span className="text-[10px] text-slate-300">|</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateExchangeRow(row.id, {
+                                      purityPercent: 100,
+                                      ratePerGm: settings.defaultGold22kRate || 0,
+                                    })
+                                  }
+                                  className="text-[10px] font-bold text-[#0B132B] hover:underline"
+                                >
+                                  22K@100%
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <NumericInput
+                            value={row.ratePerGm}
+                            placeholder="0"
+                            onChangeValue={(num) =>
+                              handleUpdateExchangeRow(row.id, { ratePerGm: num })
+                            }
+                            className="h-10 w-full rounded-lg border border-[#E8DFD1] bg-white px-3 font-mono text-sm tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {row.grossWeight > 0 && (
+                        <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          {row.metalType}: {round3(row.grossWeight).toFixed(3)}g × {row.purityPercent}% = Fine{' '}
+                          {round3(row.grossWeight * (row.purityPercent / 100)).toFixed(3)}g × ₹
+                          {row.ratePerGm}/gm ={' '}
+                          <strong className="text-[#0B132B]">{formatINR(row.exchangeValue)}</strong>
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
 
           <hr className="border-[#E8DFD1]" />
 
-          {/* Multi-Mode Split Payment Builder */}
+          {/* Clean Advance / Payment Entry + Split Payments List */}
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E8DFD1] bg-[#FAF7F2] px-3.5 py-2.5">
               <div>
@@ -2600,87 +2761,47 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
               </span>
             </div>
 
-            {/* Split Payment Builder Box */}
-            <div className="rounded-xl border border-[#D4AF37]/50 bg-[#FDFBF7] p-3.5">
-              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            {/* Clean Advance / Payment Box */}
+            <div className="rounded-xl border border-[#D4AF37]/50 bg-[#FDFBF7] p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-[#785106]">
-                    Split Payment Builder (Cash · UPI · Bank Transfer · Card)
+                    {isEstimate ? 'Record Advance Payment' : 'Record Payment (Split Supported)'}
                   </h4>
                   <p className="text-[11px] text-slate-500">
-                    Combine multiple payment modes in one bill — logged separately in Daily Galla.
+                    Enter amount, pick mode, and click{' '}
+                    <strong>{isEstimate ? '+ Add Advance' : '+ Add Payment'}</strong>.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSetFullPaid}
-                    className="whitespace-nowrap rounded-md border border-[#E8DFD1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#785106] transition-colors hover:border-[#D4AF37] hover:bg-[#FEF9EC]"
-                  >
-                    Mark Full Paid
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddSplitRow}
-                    className="btn-navy inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-bold"
-                  >
-                    <Plus className="h-3 w-3 text-[#D4AF37]" />
-                    Add Payment Mode
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleSetFullPaid}
+                  className="whitespace-nowrap rounded-md border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#785106] transition-colors hover:border-[#D4AF37] hover:bg-[#FEF9EC]"
+                >
+                  Mark Full Paid
+                </button>
               </div>
 
-              {/* Conditional Advance Order Rate-Lock Rule + Salesperson Override */}
+              {/* Clean Compact 60% Rate Lock Checkbox for Advance Orders (Zero Warning Banners) */}
               {isEstimate && (
-                <div
-                  className={`mb-3 rounded-xl border px-3.5 py-3 text-xs ${
-                    effectiveRateLocked
-                      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-950'
-                      : 'border-amber-300 bg-amber-50 text-amber-950'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 font-bold">
-                        {effectiveRateLocked ? (
-                          <Lock className="h-3.5 w-3.5 text-emerald-700" />
-                        ) : (
-                          <Unlock className="h-3.5 w-3.5 text-amber-700" />
-                        )}
-                        {effectiveRateLocked
-                          ? draftInvoice.rateLockOverride && !meetsMinAdvanceLock
-                            ? `Rate Locked via Staff Override (Locked by ${draftInvoice.rateLockedBy || currentUserName})`
-                            : `Rate Locked @ Today's Booking Rate`
-                          : `Rate NOT Locked (Advance below required ${minAdvanceLockPct}% — Prevailing Delivery Date Rate Applies)`}
-                      </div>
-                      <div className="text-[11px] opacity-85 tabular-nums">
-                        Advance Paid: <strong>{formatINR(draftInvoice.amountPaid)}</strong> of{' '}
-                        <strong>{formatINR(draftInvoice.grandTotal)}</strong> (
-                        <strong>{orderAdvancePct.toFixed(1)}%</strong> · Policy min:{' '}
-                        <strong>{minAdvanceLockPct}%</strong>)
-                      </div>
-                    </div>
-
-                    {!meetsMinAdvanceLock && (
-                      <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[#D4AF37]/70 bg-white px-3 py-1.5 text-[11px] font-bold text-[#0B132B]">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(draftInvoice.rateLockOverride)}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            onChangeDraft(
-                              recomputeDraft({
-                                rateLockOverride: checked,
-                                rateLockedBy: checked ? currentUserName : undefined,
-                              })
-                            );
-                          }}
-                          className="h-3.5 w-3.5 accent-[#B8860B]"
-                        />
-                        <span>Salesperson / Owner Rate-Lock Override</span>
-                      </label>
-                    )}
-                  </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E8DFD1] bg-white px-3.5 py-2.5">
+                  <label className="inline-flex cursor-pointer items-center gap-2.5 text-xs font-bold text-[#0B132B]">
+                    <input
+                      type="checkbox"
+                      checked={effectiveRateLocked}
+                      onChange={(e) => handleToggleRateLockCheckbox(e.target.checked)}
+                      className="h-4 w-4 rounded accent-[#B8860B]"
+                    />
+                    <Lock
+                      className={`h-3.5 w-3.5 ${
+                        effectiveRateLocked ? 'text-[#B8860B]' : 'text-slate-400'
+                      }`}
+                    />
+                    <span>Lock Rate</span>
+                  </label>
+                  <span className="text-[11px] text-[#6E6354] tabular-nums">
+                    Auto-locks at {minAdvanceLockPct}% advance ({orderAdvancePct.toFixed(0)}% paid)
+                  </span>
                 </div>
               )}
 
@@ -2688,7 +2809,7 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
               {triggersSec269ST && (
                 <div
                   role="alert"
-                  className="mb-3 flex items-start gap-2.5 rounded-xl border-2 border-red-400 bg-red-50 px-3.5 py-3 text-xs text-red-950"
+                  className="flex items-start gap-2.5 rounded-xl border-2 border-red-400 bg-red-50 px-3.5 py-3 text-xs text-red-950"
                 >
                   <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                   <div>
@@ -2699,100 +2820,158 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                     <p className="mt-0.5 text-[11px] leading-relaxed text-red-900">
                       Accepting ₹2,00,000 or more in Cash on a single invoice attracts a{' '}
                       <strong>100% penalty under Section 269ST</strong>. Split the excess amount into{' '}
-                      <strong>UPI, Bank Transfer, or Card</strong> below.
+                      <strong>UPI, Bank Transfer, or Card</strong>.
                     </p>
                   </div>
                 </div>
               )}
 
-              <div className="space-y-2">
-                {splitRows.map((row, idx) => (
-                  <div
-                    key={row.id}
-                    className="flex flex-wrap items-center gap-2 rounded-lg border border-[#E8DFD1] bg-white p-2 sm:flex-nowrap"
-                  >
-                    <select
-                      value={row.mode}
-                      onChange={(e) =>
-                        handleSplitRowChange(idx, {
-                          mode: e.target.value as SinglePaymentMode,
-                        })
-                      }
-                      className="h-9 w-full rounded-md border border-[#E8DFD1] bg-[#FAF7F2] px-2.5 text-xs font-bold text-[#0B132B] focus:border-[#D4AF37] focus:outline-none sm:w-40"
+              {/* Quick Payment Entry Bar: Amount ₹ + Mode + Explicit + Add Advance / + Add Payment */}
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="relative flex-1">
+                  <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-slate-400">
+                    ₹
+                  </span>
+                  <NumericInput
+                    value={quickPayAmount}
+                    placeholder={isEstimate ? 'Enter advance ₹' : 'Enter amount ₹'}
+                    onChangeValue={(num) => setQuickPayAmount(num)}
+                    className="h-11 w-full rounded-lg border border-[#D6C7B2] bg-white pl-7 pr-16 text-right font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
+                  />
+                  {draftInvoice.balanceDue > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickPayAmount(round2(draftInvoice.balanceDue))}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded bg-[#FEF9EC] px-2 py-1 text-[10px] font-bold text-[#785106] hover:bg-[#F5E6C4]"
                     >
-                      {SINGLE_PAYMENT_MODES.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
+                      Bal
+                    </button>
+                  )}
+                </div>
 
-                    <div className="relative flex-1">
-                      <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-slate-400">
-                        ₹
-                      </span>
-                      <NumericInput
-                        value={row.amount}
-                        placeholder="0"
-                        onChangeValue={(num) => handleSplitRowChange(idx, { amount: num })}
-                        className="h-9 w-full rounded-md border border-[#E8DFD1] bg-white pl-6 pr-2.5 text-right font-mono text-sm font-bold text-[#0B132B] tabular-nums focus:border-[#D4AF37] focus:outline-none"
-                      />
-                    </div>
+                <select
+                  value={quickPayMode}
+                  onChange={(e) => setQuickPayMode(e.target.value as SinglePaymentMode)}
+                  className="h-11 rounded-lg border border-[#D6C7B2] bg-white px-3 text-xs font-bold text-[#0B132B] focus:border-[#D4AF37] focus:outline-none sm:w-40"
+                >
+                  {SINGLE_PAYMENT_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
 
-                    {draftInvoice.balanceDue > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => handleFillBalanceIntoSplit(idx)}
-                        title="Fill remaining balance into this mode"
-                        className="h-9 shrink-0 whitespace-nowrap rounded-md border border-[#D4AF37]/60 bg-[#FEF9EC] px-2.5 text-[11px] font-bold text-[#785106] hover:bg-[#FAF0D1]"
-                      >
-                        Fill Bal
-                      </button>
-                    )}
+                <button
+                  type="button"
+                  onClick={handleAddQuickPayment}
+                  className="btn-gold inline-flex h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap px-4 text-xs font-bold"
+                >
+                  <Plus className="h-4 w-4" />
+                  {isEstimate ? '+ Add Advance' : '+ Add Payment'}
+                </button>
+              </div>
 
-                    {splitRows.length > 1 && (
+              {/* Explicit Confirmation Message after Adding Payment / Advance */}
+              {paymentAddedNotice && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900"
+                >
+                  <Check className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <span>{paymentAddedNotice}</span>
+                </div>
+              )}
+
+              {/* Visible List of Recorded Payments */}
+              {splitRows.length > 0 ? (
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#6E6354]">
+                    {isEstimate ? 'Added Advances' : 'Added Payments'} ({splitRows.length})
+                  </div>
+                  {splitRows.map((row, idx) => (
+                    <div
+                      key={row.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-[#E8DFD1] bg-white px-3.5 py-2"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="inline-flex rounded-md bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-bold text-[#0B132B] border border-[#E8DFD1]">
+                          {row.mode}
+                        </span>
+                        <span className="font-mono text-sm font-extrabold text-[#0B132B] tabular-nums">
+                          {formatINR(row.amount)}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => handleRemoveSplitRow(idx)}
-                        aria-label="Remove payment mode"
-                        className="btn-danger-soft inline-flex h-9 w-9 shrink-0 items-center justify-center"
+                        aria-label="Remove payment entry"
+                        className="btn-danger-soft inline-flex h-8 w-8 shrink-0 items-center justify-center"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                    )}
-                  </div>
-                ))}
-              </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs text-[#6E6354]">
+                  No {isEstimate ? 'advance' : 'payment'} added yet — balance remains due unless added above.
+                </div>
+              )}
             </div>
           </div>
 
           {/* Balance Due Row & Payment Ledger Trigger */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] px-4 py-3">
-            <div>
-              <span className="text-sm font-semibold text-[#0B132B]">
-                {isEstimate ? 'Balance Payable at Delivery' : 'Balance Due'}
-              </span>
-              <span
-                className={`ml-3 font-mono text-lg font-bold tabular-nums ${
-                  draftInvoice.balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'
-                }`}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E8DFD1] bg-[#FAF7F2] px-4 py-3">
+              <div>
+                <span className="text-sm font-semibold text-[#0B132B]">
+                  {isEstimate ? 'Balance Payable at Delivery' : 'Balance Due'}
+                </span>
+                <span
+                  className={`ml-3 font-mono text-lg font-bold tabular-nums ${
+                    draftInvoice.balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'
+                  }`}
+                >
+                  {draftInvoice.balanceDue > 0
+                    ? formatINR(draftInvoice.balanceDue)
+                    : '₹0.00 (Paid in Full)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenPaymentLedger(draftInvoice)}
+                className="btn-navy inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-bold"
               >
-                {draftInvoice.balanceDue > 0
-                  ? formatINR(draftInvoice.balanceDue)
-                  : '₹0.00 (Paid in Full)'}
-              </span>
+                <History className="h-3.5 w-3.5 text-[#D4AF37]" />
+                Payment Ledger &amp; History
+                {draftInvoice.paymentHistory && draftInvoice.paymentHistory.length > 0
+                  ? ` (${draftInvoice.paymentHistory.length})`
+                  : ''}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenPaymentLedger(draftInvoice)}
-              className="btn-navy inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-bold"
-            >
-              <History className="h-3.5 w-3.5 text-[#D4AF37]" />
-              Payment Ledger &amp; History
-              {draftInvoice.paymentHistory && draftInvoice.paymentHistory.length > 0
-                ? ` (${draftInvoice.paymentHistory.length})`
-                : ''}
-            </button>
+
+            {overpaidAmount > 0.5 && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                  <span>
+                    Total Paid exceeds Grand Total by{' '}
+                    <strong className="font-mono">{formatINR(overpaidAmount)}</strong>. Verify split
+                    amounts or match Grand Total so Cash Galla stays accurate.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSetFullPaid}
+                  className="shrink-0 rounded-md bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-800"
+                >
+                  Match Grand Total
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2880,11 +3059,35 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
               )}
 
               {draftInvoice.oldExchange.exchangeValue > 0 && (
-                <div className="flex justify-between border-t border-[#E8DFD1]/60 pt-1.5 font-semibold text-[#B8860B]">
-                  <dt>Less: Old Gold Exchange Credit</dt>
-                  <dd className="font-mono tabular-nums">
-                    -{formatINR(draftInvoice.oldExchange.exchangeValue)}
-                  </dd>
+                <div className="border-t border-[#E8DFD1]/60 pt-1.5 space-y-1">
+                  {exchangeRows.filter((r) => r.exchangeValue > 0).length > 1 ? (
+                    exchangeRows
+                      .filter((r) => r.exchangeValue > 0)
+                      .map((row) => (
+                        <div
+                          key={row.id}
+                          className="flex justify-between text-xs font-semibold text-[#B8860B]"
+                        >
+                          <dt>
+                            Less: {row.metalType} ({row.grossWeight.toFixed(3)}g)
+                          </dt>
+                          <dd className="font-mono tabular-nums">
+                            -{formatINR(row.exchangeValue)}
+                          </dd>
+                        </div>
+                      ))
+                  ) : (
+                    <div className="flex justify-between font-semibold text-[#B8860B]">
+                      <dt>
+                        Less:{' '}
+                        {exchangeRows.find((r) => r.exchangeValue > 0)?.metalType || 'Old Metal'}{' '}
+                        Exchange Credit
+                      </dt>
+                      <dd className="font-mono tabular-nums">
+                        -{formatINR(draftInvoice.oldExchange.exchangeValue)}
+                      </dd>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2900,6 +3103,21 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
               </div>
             </dl>
 
+            {excessOldExchangeCredit > 0.5 && (
+              <div
+                role="alert"
+                className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <span>
+                  Old Gold Credit exceeds new jewellery value by{' '}
+                  <strong className="font-mono">{formatINR(excessOldExchangeCredit)}</strong>. Net
+                  Payable is clamped to <strong>₹0</strong> — record cash refund / credit note
+                  separately.
+                </span>
+              </div>
+            )}
+
             {/* Dedicated Counter Special Discount Box directly above Grand Total */}
             <div className="mt-3.5 rounded-xl border border-[#D4AF37]/60 bg-[#FEF9EC] p-3">
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
@@ -2910,28 +3128,14 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        const baseTotal =
-                          draftInvoice.grandTotal + (Number(draftInvoice.discount) || 0);
-                        const remainder = baseTotal % 100;
-                        if (remainder > 0) {
-                          onChangeDraft(recomputeDraft({ discount: remainder }, true));
-                        }
-                      }}
+                      onClick={() => applyCounterRoundDiscount(100)}
                       className="rounded border border-[#D4AF37]/60 bg-white px-2 py-0.5 text-[10px] font-bold text-[#785106] hover:bg-[#FAF0D1]"
                     >
                       Round ₹100
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        const baseTotal =
-                          draftInvoice.grandTotal + (Number(draftInvoice.discount) || 0);
-                        const remainder = baseTotal % 500;
-                        if (remainder > 0) {
-                          onChangeDraft(recomputeDraft({ discount: remainder }, true));
-                        }
-                      }}
+                      onClick={() => applyCounterRoundDiscount(500)}
                       className="rounded border border-[#D4AF37]/60 bg-white px-2 py-0.5 text-[10px] font-bold text-[#785106] hover:bg-[#FAF0D1]"
                     >
                       Round ₹500
@@ -3005,14 +3209,34 @@ export const NewBillTab: React.FC<NewBillTabProps> = ({
                 : 'Save Bill'}
           </button>
 
-          <button
-            type="button"
-            onClick={onResetDraft}
-            className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-semibold"
-          >
-            <RotateCcw className="h-4 w-4 text-[#B8860B]" />
-            New Blank Bill
-          </button>
+          {confirmResetDraft ? (
+            <div className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs">
+              <span className="font-bold text-rose-800">Discard unsaved bill?</span>
+              <button
+                type="button"
+                onClick={handleRequestResetDraft}
+                className="rounded-lg bg-rose-700 px-3 py-1.5 font-bold text-white hover:bg-rose-800"
+              >
+                Yes, Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmResetDraft(false)}
+                className="rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Keep
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRequestResetDraft}
+              className="btn-secondary inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-semibold"
+            >
+              <RotateCcw className="h-4 w-4 text-[#B8860B]" />
+              New Blank Bill
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">

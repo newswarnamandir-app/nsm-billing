@@ -30,7 +30,9 @@ import {
   CashOutflowEntry,
   Customer,
   Invoice,
+  KarigorEntry,
   PrintSize,
+  RateHistoryEntry,
   ShopSettings,
   StaffPermissionKey,
   StockItem,
@@ -57,6 +59,9 @@ interface SettingsTabProps {
   customers: Customer[];
   bondhokiLoans: BondhokiLoan[];
   schemes: SwarnaSanchayScheme[];
+  stockItems?: StockItem[];
+  rateHistory?: RateHistoryEntry[];
+  karigorEntries?: KarigorEntry[];
   cashOutflows?: CashOutflowEntry[];
   users: AppUser[];
   settings: ShopSettings;
@@ -118,6 +123,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   customers,
   bondhokiLoans,
   schemes,
+  stockItems = [],
+  rateHistory = [],
+  karigorEntries = [],
   cashOutflows = [],
   users,
   settings,
@@ -773,22 +781,46 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
 
               <div className="space-y-4">
-                <div>
-                  <label className="mb-1.5 block text-xs font-bold text-[#0B132B]">
-                    Custom Invoice Terms &amp; Conditions (Printed in Invoice Footer)
-                  </label>
-                  <textarea
-                    rows={4}
-                    placeholder="1. Goods once sold will not be taken back or exchanged for cash.&#10;2. 100% Gold exchange value on BIS Hallmarked jewellery as per prevailing rate."
-                    value={formSettings.invoiceTerms || ''}
-                    onChange={(e) =>
-                      setFormSettings({ ...formSettings, invoiceTerms: e.target.value })
-                    }
-                    className="w-full rounded-xl border border-[#E8DFD1] bg-[#FAF7F2]/60 p-3 text-xs leading-relaxed text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
-                  />
-                  <p className="mt-1 text-[11px] text-[#6E6354]">
-                    Put each condition on a new line. These terms render cleanly inside the footer box on both A5 &amp; A4 invoices.
-                  </p>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  <div>
+                    <label className="mb-1.5 block text-xs font-bold text-[#0B132B]">
+                      Invoice Terms &amp; Conditions — English (Printed in Footer)
+                    </label>
+                    <textarea
+                      rows={4}
+                      placeholder="1. Purity & weight verified at counter at the time of delivery.&#10;2. Goods once sold can be exchanged as per showroom buyback policy."
+                      value={formSettings.invoiceTerms || ''}
+                      onChange={(e) =>
+                        setFormSettings({ ...formSettings, invoiceTerms: e.target.value })
+                      }
+                      className="w-full rounded-xl border border-[#E8DFD1] bg-[#FAF7F2]/60 p-3 text-xs leading-relaxed text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] text-[#6E6354]">
+                      Printed automatically when English preview/print is selected.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      className="mb-1.5 block text-xs font-bold text-[#0B132B]"
+                      style={{ fontFamily: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif" }}
+                    >
+                      ইনভয়েস শর্তাবলী — বাংলা (Bengali Invoice Terms on Print)
+                    </label>
+                    <textarea
+                      rows={4}
+                      placeholder="ডেলিভারির সময় কাউন্টারে গহনার বিশুদ্ধতা ও ওজন যাচাই করে নেবেন।&#10;বিক্রিত গহনা শোরুমের বিনিময় নীতিমালা অনুযায়ী পরিবর্তনযোগ্য।"
+                      value={formSettings.invoiceTermsBn || ''}
+                      onChange={(e) =>
+                        setFormSettings({ ...formSettings, invoiceTermsBn: e.target.value })
+                      }
+                      style={{ fontFamily: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif" }}
+                      className="w-full rounded-xl border border-[#E8DFD1] bg-[#FAF7F2]/60 p-3 text-xs leading-relaxed text-[#0B132B] focus:border-[#D4AF37] focus:bg-white focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] text-[#6E6354]">
+                      Printed automatically when বাংলা (Bengali) language is selected in Invoice Print Preview.
+                    </p>
+                  </div>
                 </div>
 
                 <div>
@@ -897,7 +929,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       step="0.1"
                       value={formSettings.markup22kPct ?? 0}
                       onChange={(e) => {
-                        const nextPct = Math.max(0, parseFloat(e.target.value) || 0);
+                        const nextPct = Math.min(15, Math.max(0, parseFloat(e.target.value) || 0));
                         const nextSettings = { ...formSettings, markup22kPct: nextPct };
                         const derived = calculateDerivedGoldRates(
                           nextSettings.defaultGold24kRate ?? 0,
@@ -926,7 +958,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       step="0.1"
                       value={formSettings.markup18kPct ?? 2}
                       onChange={(e) => {
-                        const nextPct = Math.max(0, parseFloat(e.target.value) || 0);
+                        const nextPct = Math.min(15, Math.max(0, parseFloat(e.target.value) || 0));
                         const nextSettings = { ...formSettings, markup18kPct: nextPct };
                         const derived = calculateDerivedGoldRates(
                           nextSettings.defaultGold24kRate ?? 0,
@@ -955,7 +987,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       step="0.1"
                       value={formSettings.markup14kPct ?? 3}
                       onChange={(e) => {
-                        const nextPct = Math.max(0, parseFloat(e.target.value) || 0);
+                        const nextPct = Math.min(15, Math.max(0, parseFloat(e.target.value) || 0));
                         const nextSettings = { ...formSettings, markup14kPct: nextPct };
                         const derived = calculateDerivedGoldRates(
                           nextSettings.defaultGold24kRate ?? 0,
@@ -984,7 +1016,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       step="0.1"
                       value={formSettings.markup9kPct ?? 4}
                       onChange={(e) => {
-                        const nextPct = Math.max(0, parseFloat(e.target.value) || 0);
+                        const nextPct = Math.min(15, Math.max(0, parseFloat(e.target.value) || 0));
                         const nextSettings = { ...formSettings, markup9kPct: nextPct };
                         const derived = calculateDerivedGoldRates(
                           nextSettings.defaultGold24kRate ?? 0,
@@ -1138,7 +1170,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       min="0"
                       max="100"
                       step="1"
-                      value={formSettings.minAdvanceLockPct ?? 50}
+                      value={formSettings.minAdvanceLockPct ?? 60}
                       onChange={(e) =>
                         setFormSettings({
                           ...formSettings,
@@ -1152,7 +1184,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-[#6E6354]">
-                    Orders paid below this % default to Rate NOT Locked (staff can override).
+                    Orders auto-lock gold rate once advance reaches this % (default 60%; checkbox can be ticked/unticked anytime).
                   </p>
                 </div>
 
@@ -1305,9 +1337,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                         formSettings,
                         bondhokiLoans,
                         schemes,
-                        [],
-                        [],
-                        [],
+                        stockItems,
+                        rateHistory,
+                        karigorEntries,
                         cashOutflows
                       )
                     }
